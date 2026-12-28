@@ -1,30 +1,22 @@
 {
   "displayName": "Kconfig Visual Editor",
-  "description": "Visual editor for Kconfig files with syntax highlighting, auto-completion, validation and menuconfig interface",
-
+  "description": "Kconfig / menuconfig 可视化编辑器，支持 ESP-IDF、Zephyr、RT-Thread，提供语法高亮与代码片段",
   "command.menuconfig.start": "打开 Kconfig 可视化编辑器",
+  "command.menuconfig.reload": "从磁盘重新加载",
   "command.saveDefconfig": "保存默认配置",
-
+  "command.showLog": "显示日志输出",
   "configuration.title": "Kconfig 可视化编辑器",
-
-  "config.enableValidation": "启用 Kconfig 文件的语法验证",
-  "config.autoHeaderPath": "生成的 C 头文件保存路径（默认：与 .config 文件同目录的 config.h）。支持绝对路径或相对于 .config 所在目录的路径",
+  "config.autoHeaderPath": "生成的 C 头文件保存路径（仅对非 RT-Thread / ESP-IDF / Zephyr 的通用项目生效；RT-Thread 固定生成 rtconfig.h，ESP-IDF 生成 build/config/sdkconfig.h，Zephyr 生成 include/generated/zephyr/autoconf.h）。默认：与 .config 同目录的 config.h；留空则不生成，支持绝对路径或相对于 .config 所在目录的路径",
   "config.uiTheme": "选择菜单配置界面使用的 UI 主题",
   "config.uiTheme.default": "默认树形导航界面",
   "config.uiTheme.modern": "现代表格布局",
-
-  "config.debug.title": "调试",
-  "config.debug.enabled": "启用调试模式，在输出面板中显示详细日志",
-  "config.debug.menu": "启用菜单专用调试日志，用于排查菜单加载问题",
-
-  "config.log.title": "日志记录",
-  "config.log.enabled": "启用 Kconfig 操作的日志记录",
-  "config.log.level": "设置日志级别（debug、info、warning、error）",
-  "config.log.outputChannel": "在 VS Code 输出面板中显示日志",
-
-  "config.validation.title": "验证",
-  "config.validation.checkSymbolReferences": "检查符号引用的有效性",
-  "config.validation.checkDependencies": "验证配置依赖关系",
-  "config.validation.warnUnusedSymbols": "显示未使用符号的警告",
-  "config.rtThread.pkgsDir": "### RT-Thread\n配置用于解析 RT-Thread 软件包的 `PKGS_DIR` 路径。扩展会自动检测常见位置，并在检测成功时将结果填充到此字段。"
+  "config.debug.startup": "始终在 webview 控制台输出启动耗时指标。",
+  "config.debug.startupSlowThresholdMs": "慢启动阈值（毫秒）。kconfig.debug.startup 关闭时，只有本轮加载超过该阈值才输出一次启动耗时摘要。",
+  "config.logging.enabled": "开启 Kconfig 输出通道日志（包含信息、警告与调试详情；默认关闭）。错误日志不受此设置影响，始终写出。",
+  "config.rtThread.rttRoot": "### RT-Thread\n配置用于应用与 SDK 分离的 RT-Thread 工程的 SDK 主仓库根目录（`RTT_ROOT` / `RTT_DIR`）。",
+  "config.rtThread.pkgsDir": "### RT-Thread\n配置用于解析 RT-Thread 软件包的 `PKGS_DIR` 路径。扩展会自动检测常见位置，并在检测成功时将结果填充到此字段。",
+  "config.autoOpen.enabled": "切换到工程根 Kconfig 文件时自动打开可视化编辑器（组件 Kconfig 不会自动打开）。",
+  "config.espIdf.idfPath": "### ESP-IDF\n配置在没有 `build/config.env` 的独立 ESP-IDF 工程中使用的 `IDF_PATH` 根目录路径。",
+  "config.prewarm.enabled": "在已信任且存在配置或构建产物的单根 Zephyr、ESP-IDF 或 RT-Thread 工作区中，激活后在后台预热 Kconfig（默认关闭；非这三类工程即使开启也不会预热）。会消耗额外的 CPU 和内存以缩短打开时间。",
+  "config.zephyr.zephyrBase": "### Zephyr\n配置在没有 `build/` 构建产物的 Zephyr 工程中用于静态预览 Kconfig 的 `ZEPHYR_BASE` 根目录路径。"
 }

@@ -1,0 +1,42 @@
+mainmenu "Eval convergence: imply semantics"
+
+config IMPLY_SRC
+	bool "imply source"
+	default y
+	imply IMPLIED_TARGET
+
+config IMPLIED_TARGET
+	bool "implied target"
+
+config CHAIN_A
+	bool "chain a"
+	default y
+	imply CHAIN_B
+
+config CHAIN_B
+	bool "chain b"
+	imply CHAIN_C
+
+config CHAIN_C
+	bool "chain c"
+
+config DIRECT_DEP
+	bool "direct dep"
+	default n
+
+config IMPLY_UNMET_SRC
+	bool "imply source with unmet target deps"
+	default y
+	imply IMPLIED_UNMET
+
+config IMPLIED_UNMET
+	bool "implied target with unmet direct dep"
+	depends on DIRECT_DEP
+
+config IMPLY_COND_SRC
+	bool "imply source with false condition"
+	default y
+	imply IMPLIED_COND_OFF if DIRECT_DEP
+
+config IMPLIED_COND_OFF
+	bool "implied only when DIRECT_DEP"

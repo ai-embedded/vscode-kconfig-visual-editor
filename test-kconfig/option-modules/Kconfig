@@ -1,0 +1,20 @@
+
+mainmenu "option modules semantics"
+
+config MODULES
+    bool "Enable modules"
+    option modules
+    default y
+
+config TRI_ALLOWED
+    tristate "tristate that can be m when modules enabled"
+    default m
+
+config TRI_DEPENDS
+    tristate "depends on MODULES"
+    depends on MODULES
+    default m
+
+config PLAIN_BOOL
+    bool "plain bool for contrast"
+    default y

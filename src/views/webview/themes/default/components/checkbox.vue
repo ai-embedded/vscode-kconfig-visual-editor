@@ -2,9 +2,9 @@
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
  You may obtain a copy of the License at
- 
+
     http://www.apache.org/licenses/LICENSE-2.0
- 
+
  Unless required by applicable law or agreed to in writing, software
  distributed under the License is distributed on an "AS IS" BASIS,
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -16,6 +16,7 @@
 import { ref, watch, computed, nextTick } from 'vue';
 import { Menu } from "../../../../../menuconfig/Menu";
 import { IconCheck, IconQuestion } from "@iconify-prerendered/vue-codicon";
+import ConfigHelpSection from "./ConfigHelpSection.vue";
 import { useMenuconfigStore } from "../../../store";
 import { storeToRefs } from "pinia";
 import { t } from "../../../i18n";
@@ -35,30 +36,23 @@ const { closeAllHelpTimestamp } = storeToRefs(store);
 const localValue = ref(props.config.value);
 const isHelpVisible = ref(false);
 
-
-// 计算是否为只读状态
 const isReadonly = computed(() => {
   return props.config.isReadonly === true;
 });
 
-// 计算值符号（用于 Kconfig 风格显示）
 const valueSymbol = computed(() => {
   return localValue.value ? '*' : ' ';
 });
 
 function handleChange() {
   if (isReadonly.value) {
-    // 如果是只读状态，阻止更改并恢复原值
+
     localValue.value = props.config.value;
     return;
   }
 
   emit('change', localValue.value);
 }
-
-const showTooltip = (message: string) => {
-  // TODO: 实现提示消息显示逻辑
-};
 
 function toggleHelp() {
   isHelpVisible.value = !isHelpVisible.value;
@@ -67,30 +61,26 @@ function toggleHelp() {
   }
 }
 
-// 监听 props.config.value 的变化，强制更新 localValue
 watch(() => props.config.value, (newValue) => {
   localValue.value = newValue;
 });
 
-// 监听只读状态变化，确保值正确显示
 watch(isReadonly, (newReadonly) => {
   if (newReadonly) {
-    // 当变为只读状态时，确保 localValue 与 props.config.value 同步
+
     localValue.value = props.config.value;
   }
 });
 
-// 防止在只读状态下通过用户交互更新值
 watch(localValue, (newValue, oldValue) => {
   if (isReadonly.value && newValue !== oldValue && newValue !== props.config.value) {
-    // 如果是只读状态且值被用户改变，立即恢复
-    nextTick(() => {
+
+    void nextTick(() => {
       localValue.value = props.config.value;
     });
   }
 });
 
-// 监听全局关闭所有帮助信息
 watch(closeAllHelpTimestamp, () => {
   if (isHelpVisible.value) {
     isHelpVisible.value = false;
@@ -104,7 +94,7 @@ watch(closeAllHelpTimestamp, () => {
     <div class="field">
       <div style="display: flex; align-items: center;">
         <div class="checkbox-wrapper">
-          <!-- 使用 Kconfig 风格的显示 -->
+
           <template v-if="isReadonly">
             <span
               :class="[
@@ -118,8 +108,8 @@ watch(closeAllHelpTimestamp, () => {
           <template v-else>
             <label
               :class="[
-                'vscode-checkbox', 
-                { 
+                'vscode-checkbox',
+                {
                   checked: localValue
                 }
               ]"
@@ -154,62 +144,13 @@ watch(closeAllHelpTimestamp, () => {
       </div>
     </div>
 
-
-
-    <!-- Enhanced help information matching Kconfiglib format -->
-    <div v-show="isHelpVisible" class="help-section">
-      <p class="help-kconfig-title">
-        <strong>Name:</strong> {{ props.config.name }}
-      </p>
-
-      <p v-if="props.config.prompt" class="help-kconfig-title">
-        <strong>Prompt:</strong> {{ props.config.prompt }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Type:</strong> {{ props.config.type }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Value:</strong> {{ props.config.value ?? 'n' }}
-      </p>
-
-      <div v-if="props.config.help" class="help-kconfig-title">
-        <strong>Help:</strong>
-        <div class="content help-content" v-html="props.config.help" />
-      </div>
-
-      <p v-if="props.config.directDepExpr" class="help-kconfig-title">
-        <strong>Direct dependencies:</strong><br>
-        {{ props.config.directDepExpr }}
-      </p>
-
-      <div class="help-kconfig-title">
-        <p v-if="props.config.sourceFile && props.config.linenr">
-          <strong>At:</strong> {{ props.config.sourceFile }}:{{ props.config.linenr }}
-        </p>
-        <p v-else-if="props.config.sourceFile">
-          <strong>Source:</strong> {{ props.config.sourceFile }}
-        </p>
-
-        <p v-if="props.config.menuPath">
-          <strong>Menu path:</strong> {{ props.config.menuPath }}
-        </p>
-
-        <div v-if="props.config.sourceFiles && props.config.sourceFiles.length > 0">
-          <strong>Includes:</strong>
-          <ul style="margin: 5px 0; padding-left: 20px;">
-            <li v-for="(file, index) in props.config.sourceFiles" :key="index">{{ file }}</li>
-          </ul>
-        </div>
-      </div>
-    </div>
+    <ConfigHelpSection v-show="isHelpVisible" :config="props.config" />
   </div>
 </template>
 
 <style scoped>
 .checkbox-container {
-  /* Use form-group spacing from reference project - 缩进由父组件configElement控制 */
+
   padding-left: 0px;
   margin-top: 9px;
   margin-bottom: 9px;
@@ -224,7 +165,7 @@ watch(closeAllHelpTimestamp, () => {
   display: flex;
   align-items: center;
   gap: 12px;
-  position: relative; /* 为调试信息提供定位上下文 */
+  position: relative;
 }
 
 .vscode-checkbox {
@@ -348,14 +289,12 @@ watch(closeAllHelpTimestamp, () => {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 
-/* 浅色主题的帮助信息背景 */
 :global(.vscode-light) .help-section {
   background-color: rgba(245, 245, 245, 0.8);
   border-left-color: var(--vscode-textLink-foreground, #0066b8);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
-/* 深色主题的帮助信息背景 */
 :global(.vscode-dark) .help-section {
   background-color: rgba(45, 45, 48, 0.6);
   border-left-color: var(--vscode-textLink-foreground, #4db6ac);
@@ -367,11 +306,10 @@ watch(closeAllHelpTimestamp, () => {
   margin-top: 4px;
 }
 
-/* 只读状态样式 */
 .vscode-checkbox.readonly {
   opacity: 0.6;
   cursor: not-allowed;
-  pointer-events: none; /* 禁止所有鼠标事件 */
+  pointer-events: none;
 }
 
 .vscode-checkbox.readonly .icon {
@@ -384,7 +322,6 @@ watch(closeAllHelpTimestamp, () => {
   cursor: not-allowed;
 }
 
-/* Kconfig 风格的固定值显示 - 模拟被锁定的选中复选框 */
 .kconfig-value-fixed {
   display: inline-flex;
   align-items: center;
@@ -402,7 +339,7 @@ watch(closeAllHelpTimestamp, () => {
   border-radius: 3px;
   user-select: none;
   cursor: not-allowed;
-  /* 确保文字居中 */
+
   line-height: 1;
   text-align: center;
 }

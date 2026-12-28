@@ -1,6 +1,8 @@
 import * as os from "os";
 import * as path from "path";
 
+export const DEFAULT_PKGS_DIR_SETTING = "~/.env/packages";
+
 export type RtThreadPkgsDirSource =
     | "configuration"
     | "environment"
@@ -11,7 +13,7 @@ export type RtThreadPkgsDirSource =
 
 export function formatPkgsDirForConfig(
     resolvedPath: string,
-    source: RtThreadPkgsDirSource,
+    _source: RtThreadPkgsDirSource,
     homeDir: string = os.homedir()
 ): string {
     if (!resolvedPath) {
@@ -22,7 +24,7 @@ export function formatPkgsDirForConfig(
         return resolvedPath;
     }
 
-    return path.join("~", ".env", "packages");
+    return DEFAULT_PKGS_DIR_SETTING;
 }
 
 export function isDefaultPkgsDirValue(value: string, homeDir: string = os.homedir()): boolean {

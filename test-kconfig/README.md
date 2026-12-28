@@ -2,7 +2,7 @@
 
 ## Overview
 - End-to-end fixtures for the VS Code Kconfig extension and language services, spanning parsing, highlighting, and menu interactions.
-- Ships 16 themed directories, 39+ test files, and over 195 configuration symbols, covering fundamentals through advanced keywords.
+- Ships themed directories covering fundamentals through advanced keywords.
 - Scenarios are curated from RT-Thread and the Linux kernel to keep every syntax feature grounded in real-world usage.
 
 ## Directory Map
@@ -25,12 +25,46 @@
 | `simple-if/` | Simple `if` | Minimal `if` blocks for conditional visibility regression |
 | `source/` | Include keywords | `source`/`rsource`/`osource`/`orsource`, glob patterns, nested includes, missing-file tolerance |
 
+### Additional fixtures
+| Directory | Notes |
+| --- | --- |
+| `choice-default-if/` | Choice-level `default <member> if <cond>`: the conditional pick and the fall-through pick are **different members**. Ships a `.config` (`CONFIG_GATE=n`) so the **initial state** is already discriminating — dropping the `if` guard turns the push-CI behaviorGolden red. |
+| `choice-name-collision/` | Two symbols sharing a name across `choice` namespaces (kconfiglib `syms[X]` UNKNOWN semantics). |
+| `choice-nested/` | Nested `choice` inside a `choice` member; inner selection must not leak into the outer one. |
+| `deep-if-nesting/` | Deeply nested `if` blocks (flattening depth and dep propagation). |
+| `expandvars-braces/` | `${VAR}` brace form in `source`; only env lookups, undefined kept verbatim. |
+| `clamp-restore/` | Range clamping: storing an out-of-range value vs reading it back. |
+| `config-value-roundtrip/` | Non-bool values survive a load → write round trip. |
+| `defbool/` | `def_bool` shorthand. |
+| `eval-depchain/` | `depends on` chain propagation. |
+| `eval-imply/` | `imply` without forcing. |
+| `eval-select-cond/` | Conditional `select` toggling. |
+| `eval-value-gate/` | Value written only when the gate holds. |
+| `header-gate/` | Menu comment-header visibility gate. |
+| `menuconfig-nested/` | Nested `menuconfig` tree shape (`INNER_DETAIL` hangs under `INNER`, not `OUTER`). |
+| `nested-menu/` | Nested `menu` with `visible if`: a parent chain must not leak into a child header. |
+| `option-env/` | `option env` / `option defconfig_list` with a deliberately missing variable. |
+| `option-modules/` | `modules` keyword and `m` state. |
+| `parser-choice-scope/` | `choice` scope boundaries. |
+| `parser-choice-unterminated/` | *Skipped — official Kconfiglib rejects it on purpose.* |
+| `parser-lexical/` | Lexer edge cases (quoting, continuation, comments). |
+| `select-cycle/` | *Skipped — intentional dependency loop.* |
+| `select-dep-gate/` | `select` gated by `depends on`. |
+| `theme-readonly/` | Read-only rows in the UI. |
+| `tristate-modules/` | `tristate` module states end to end. |
+| `user-value/` | User values overriding defaults. |
+| `var-assign-chain/` | `:=` (immediate) vs `=` (deferred) variable expansion. |
+
+
 ## Covered Grammar Summary
 - **Logical operators**: `!`, `&&`, `||`, precedence control with parentheses, negation combos, mixed expressions.
 - **Comparison operators**: `= != < > <= >=`, range bounds, logic combinations.
 - **Control structures**: `if`/`endif`, deep nesting, conditional menus and choices.
 - **Dependency directives**: Multi-clause `depends on`, conditional `select`, `imply` (including guarded forms), `visible if`.
 - **Data types**: `bool`, `tristate`, `int`, `hex`, `string`, module states, conditional defaults.
+- **Choice-level defaults**: `default <member> if <cond>` where the conditional pick and the fall-through pick differ (`choice-default-if/`).
+- **Variable expansion**: `:=` (immediate) versus `=` (deferred) (`var-assign-chain/`).
+- **Hidden symbols**: bare `bool|int|hex|string|tristate` (no prompt) still receive defaults (`config/`, `config-value-roundtrip/`).
 - **Include family**: `source`, `rsource`, `osource`, `orsource`, wildcards, relative paths, optional files.
 - **Advanced keywords**: `modules`, `option env`, `option defconfig_list`, environment variable references and warning handling.
 - **Realistic scenarios**: Networking, storage, driver-inspired examples for full UI and parser validation.

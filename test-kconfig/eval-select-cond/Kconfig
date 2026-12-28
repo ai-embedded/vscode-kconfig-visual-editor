@@ -1,0 +1,23 @@
+mainmenu "Eval convergence: conditional select"
+
+config SEL_COND
+	bool "select gate"
+	default n
+
+config SEL_SRC
+	bool "select source"
+	default y
+	select SEL_TARGET if SEL_COND
+
+config SEL_TARGET
+	bool "select target"
+	default n
+
+config PLAIN_SRC
+	bool "plain select source"
+	default y
+	select PLAIN_TARGET
+
+config PLAIN_TARGET
+	bool "plain select target"
+	default n

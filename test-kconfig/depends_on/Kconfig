@@ -1,4 +1,3 @@
-# Simple depends on test file
 
 config ENABLE_FEATURE_A
     bool "Enable Feature A"

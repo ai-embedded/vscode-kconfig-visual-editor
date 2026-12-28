@@ -1,113 +1,44 @@
-# 开发文件
-.vscode/**
-.vscode-test/**
-src/**
-.gitignore
-.yarnrc
-vsc-extension-quickstart.md
-**/tsconfig.json
-**/.eslintrc.json
-**/.eslintrc.js
-**/*.map
-**/*.ts
-tsconfig.json
-webpack.config.js
-build.sh
+# 白名单式清单（TEST-12）：先拒收一切，再逐项放行运行时与 Marketplace 真正需要的
+# 文件。旧的"黑名单"写法每出现一个新工具目录（如 .code-review-graph/、.c8rc.json、
+# tsconfig.vue-test.json）就要记得补一行，漏一行就把开发产物打进 .vsix——实测
+# `npx vsce ls` 曾把 .code-review-graph/graph.db 打进包。改白名单后，新增开发目录
+# 默认不会泄漏；新运行时资源必须显式加一行放行，评审时一眼可见。
+#
+# vsce 语义备忘（见 node_modules/@vscode/vsce/out/package.js 的 collectFiles）：
+#   1. 一条文件路径只要命中任意一条 ignore 模式、且不命中任意一条 ! 放行模式，
+#      就被排除——即「! 放行永远赢，与书写顺序无关」（不是 .gitignore 的
+#      last-match-wins）。因此不能用 `!dist/**` 放行后再写 `dist/**/*.map`
+#      排除：放行的粒度必须精确到要保留的文件本身。
+#   2. `#` 开头的行是注释；vsce 会自动放行 package.json 与 README。
+#   3. 首行 `**` 在 minimatch({dot:true}) 下匹配一切路径（含点文件/点目录），
+#      实测 vsce ls 全量生效。
 
-# 测试文件
-test/**
-**/test/**
-**/*.test.*
-**/*.spec.*
-out/test/**
+## ── 拒收一切 ─────────────────────────────────────────────────
+**
 
-# 文档文件
-*.md
+## ── 运行时产物（webpack；逐文件放行，避免连 sourcemap/analyze 产物一起放行）──
+!dist/extension.js
+!dist/views/webview-bundle.js
+!dist/views/webview-bundle.js.LICENSE.txt
+
+## ── 扩展元数据 / Marketplace 页面 ────────────────────────────
+!package.json
 !README.md
-docs/**
-DEBUG_*.md
-SSH_DEBUG_STEPS.md
-ESP_IDF_FEATURES.md
-11.md
-resources/icons/install-complete.svg
+!README_zh.md
+# Marketplace 的 Changelog 标签页只读取包内的 CHANGELOG.md，必须放行
+!CHANGELOG.md
+!LICENSE
+# %key% 本地化占位符的替换资源
+!package.nls.json
+!package.nls.zh-cn.json
+!package.nls.zh-tw.json
 
-# 构建临时文件
-out/**
-*.vsix
-*.log
-.DS_Store
-Thumbs.db
-
-# 开发工具配置
-.eslintrc.*
-.prettierrc.*
-.editorconfig
-.nyc_output
-coverage/
-*.tsbuildinfo
-
-# 示例和测试文件
-test_*.txt
-Kconfig
-examples/
-sample/
-*.txt
-!README.txt
-
-# CI/CD 文件
-.github/
-.gitlab-ci.yml
-.travis.yml
-azure-pipelines.yml
-.circleci/
-
-# 包管理文件 (但保留 package-lock.json 用于版本锁定)
-yarn.lock
-pnpm-lock.yaml
-
-# 不要打包 node_modules，webpack 会处理依赖
-node_modules/**
-
-# IDE 文件
-.idea/
-*.swp
-*.swo
-*~
-.claude
-.kiro
-
-# 测试文件
-test-kconfig/
-
-# 图片文件（开发使用，不需要打包）
-images/
-
-# 保留必要的编译输出
-!dist/**/*.js
-
-test
-third_party
-
-rt-thread
-
-# 开发和测试文件（不应打包）
-generateReport.js
-AccurateLayeredTester.js
-kconfiglib_indent_results.json
-test-kconfig-indent.kconfig
-*.patch
-tsconfig.main.json
-.watch.pid
-bundle-*.html
-bundle-*.json
-dist/views/bundle-*.html
-dist/views/bundle-*.json
-
-# Python 开发脚本
-*.py
-
-# ESLint 配置文件（运行时不需要）
-.eslintignore
-
-# Kconfig cache
-.kconfig-cache
+## ── 运行时资源 ──────────────────────────────────────────────
+# package.json 的 languages/grammars 引用
+!kconfig-language-configuration.json
+!syntaxes/**
+!snippets/**
+# package.json 的 icon / menus 图标
+!resources/**
+# README 截图（Marketplace 页面引用）
+!images/**

@@ -1,5 +1,3 @@
-# modules/usb/Kconfig
-# USB module configuration automatically loaded via rsource "modules/*/Kconfig"
 
 menu "USB module"
 

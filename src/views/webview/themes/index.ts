@@ -19,8 +19,4 @@ export function resolveTheme(theme?: string): Component {
   return themeRegistry[defaultThemeKey];
 }
 
-export function getAvailableThemes(): ThemeKey[] {
-  return Object.keys(themeRegistry) as ThemeKey[];
-}
-
 export default resolveTheme;

@@ -1,9 +1,6 @@
-# Logical operator complex combination testing
-# Test &&, ||, ! and their complex combinations
 
 mainmenu "Logical operator complex combination testing"
 
-# ==================== Basic configuration options ====================
 config FEATURE_A
     bool "Function A"
     default n
@@ -28,7 +25,6 @@ config FEATURE_D
     help
       Basic function D, used to test logical combinations.
 
-# ==================== Test 1: Negation Operator ! ====================
 menu "Test 1: Negation operator !"
 
 config TEST_NOT_A
@@ -47,7 +43,6 @@ config TEST_NOT_B
 
 endmenu
 
-# ==================== Test 2: Multiple Conditions AND ====================
 menu "Test 2: Multiple Conditional AND Combinations"
 
 config TEST_AND_TWO
@@ -73,7 +68,6 @@ config TEST_AND_FOUR
 
 endmenu
 
-# ==================== Test 3: Multiple conditions OR ====================
 menu "Test 3: Multi-condition OR combination"
 
 config TEST_OR_TWO
@@ -99,7 +93,6 @@ config TEST_OR_FOUR
 
 endmenu
 
-# ==================== Test 4: Mixing AND and OR ====================
 menu "Test 4: Mixed AND and OR operations"
 
 config TEST_MIXED_1
@@ -127,7 +120,6 @@ config TEST_MIXED_3
 
 endmenu
 
-# ==================== Test 5: Expressions with parentheses ====================
 menu "Test 5: Parenthesized priority control"
 
 config TEST_PARENS_1
@@ -160,7 +152,6 @@ config TEST_PARENS_4
 
 endmenu
 
-# ==================== Test 6: Negation operator combinations ====================
 menu "Test 6: Negative operator combinations"
 
 config TEST_NOT_AND_1
@@ -207,7 +198,6 @@ config TEST_NOT_OR_3
 
 endmenu
 
-# ==================== Test 7: Negate the entire expression ====================
 menu "Test 7: Negating compound expressions"
 
 config TEST_NOT_PARENS_1
@@ -240,7 +230,6 @@ config TEST_NOT_PARENS_4
 
 endmenu
 
-# ==================== Test 8: Extremely complex combinations ====================
 menu "Test 8: Extremely complex logical expressions"
 
 config TEST_COMPLEX_1
@@ -273,7 +262,6 @@ config TEST_COMPLEX_4
 
 endmenu
 
-# ==================== Test 9: Multiple depends on ====================
 menu "Test 9: Multiple depends on statements"
 
 config TEST_MULTI_DEPENDS

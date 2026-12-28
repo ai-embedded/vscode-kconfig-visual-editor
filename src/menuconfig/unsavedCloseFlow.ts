@@ -9,6 +9,10 @@ interface UnsavedCloseFlowText {
     noSaveButton: string;
     saveSuccess: string;
     saveFailed: string;
+
+    retryMessage: string;
+
+    retryButton: string;
 }
 
 interface UnsavedCloseFlowOptions {
@@ -49,10 +53,27 @@ export async function runUnsavedCloseFlow(options: UnsavedCloseFlowOptions): Pro
         return;
     }
 
-    try {
-        await options.saveConfig();
-        options.setStatusBarMessage(`$(check) ${options.text.saveSuccess}`, 3000);
-    } catch {
-        options.showErrorMessage(options.text.saveFailed);
+    const retryItem: UnsavedCloseMessageItem = {
+        title: options.text.retryButton,
+        isCloseAffordance: false,
+    };
+
+    for (;;) {
+        try {
+            await options.saveConfig();
+            options.setStatusBarMessage(`$(check) ${options.text.saveSuccess}`, 3000);
+            return;
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            const retryDecision = await options.showWarningMessage(
+                `${options.text.retryMessage}\n\n${reason}`,
+                { modal: true },
+                retryItem
+            );
+            if (retryDecision !== retryItem) {
+                options.showErrorMessage(`${options.text.saveFailed}: ${reason}`);
+                return;
+            }
+        }
     }
 }

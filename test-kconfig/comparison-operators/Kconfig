@@ -1,9 +1,6 @@
-# Comparison operator testing
-# Test =, !=, <, >, <=, >= operators and their combinations with logical operators
 
 mainmenu "Comparison operator testing"
 
-# ==================== Basic configuration ====================
 config OPTIMIZATION_LEVEL
     int "Optimization level (0-3)"
     range 0 3
@@ -35,7 +32,6 @@ config FEATURE_ENABLED
     bool "enable a feature"
     default n
 
-# ==================== Test 1: Equality operator = ====================
 menu "Test 1: Equality operator (=)"
 
 config TEST_EQ_OPT0
@@ -68,7 +64,6 @@ config TEST_EQ_HEX
 
 endmenu
 
-# ==================== Test 2: Not equal to operator != ====================
 menu "Test 2: Inequality operator (!=)"
 
 config TEST_NEQ_OPT0
@@ -87,7 +82,6 @@ config TEST_NEQ_PRIORITY
 
 endmenu
 
-# ==================== Test 3: Less than operator < ====================
 menu "Test 3: Less than operator (<)"
 
 config TEST_LT_OPT
@@ -113,7 +107,6 @@ config TEST_LT_FREQ
 
 endmenu
 
-# ==================== Test 4: Greater than operator > ====================
 menu "Test 4: Greater than operator (>)"
 
 config TEST_GT_OPT
@@ -139,7 +132,6 @@ config TEST_GT_FREQ
 
 endmenu
 
-# ==================== Test 5: Less than or equal to operator <= ====================
 menu "Test 5: Less than or equal to operator (<=)"
 
 config TEST_LE_OPT
@@ -158,7 +150,6 @@ config TEST_LE_PRIORITY
 
 endmenu
 
-# ==================== Test 6: Greater than or equal to operator >= ====================
 menu "Test 6: Greater than or equal to operator (>=)"
 
 config TEST_GE_OPT
@@ -184,7 +175,6 @@ config TEST_GE_FREQ
 
 endmenu
 
-# ==================== Test 7: Combination of comparison operators and logical operators ====================
 menu "Test 7: Combining comparison operators with logical operators"
 
 config TEST_COMP_AND_1
@@ -224,7 +214,6 @@ config TEST_COMP_NOT
 
 endmenu
 
-# ==================== Test 8: Complex comparison expressions ====================
 menu "Test 8: Complex combinations of comparison expressions"
 
 config TEST_COMPLEX_RANGE
@@ -271,10 +260,8 @@ config TEST_COMPLEX_NOT_AND_COMP
 
 endmenu
 
-# ==================== Test 9: Comparison operators in different contexts ====================
 menu "Test 9: Comparison operators in different contexts"
 
-# Using comparison in default if
 config AUTO_ENABLE_HIGH_PERF
     bool "Automatically enable high performance mode"
     default y if CPU_FREQUENCY > 500
@@ -282,7 +269,6 @@ config AUTO_ENABLE_HIGH_PERF
     help
       Automatically enabled when CPU frequency > 500MHz.
 
-# Using comparisons in if blocks
 if OPTIMIZATION_LEVEL >= 2
 
 config HIGH_OPT_FEATURE
@@ -293,7 +279,6 @@ config HIGH_OPT_FEATURE
 
 endif
 
-# Using comparison in visible if
 menu "High performance options"
     visible if CPU_FREQUENCY > 200
 
@@ -307,7 +292,6 @@ endmenu
 
 endmenu
 
-# ==================== Test 10: Boundary Condition Test ====================
 menu "Test 10: Boundary Condition Test"
 
 config TEST_BOUNDARY_MIN

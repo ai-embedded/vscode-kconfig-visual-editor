@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/**
- * Expression types in Kconfig
- */
-/* eslint-disable no-unused-vars */
+import { KCONFIG_SYMBOL_CHARS } from "./symbolChars";
+
 export enum ExprType {
     SYMBOL = 'SYMBOL',
     STRING = 'STRING',
@@ -31,9 +29,6 @@ export enum ExprType {
     GREATER_EQUAL = 'GREATER_EQUAL',
 }
 
-/**
- * Expression node in the AST
- */
 export interface ExprNode {
     type: ExprType;
     value?: string | number;
@@ -41,70 +36,88 @@ export interface ExprNode {
     right?: ExprNode;
 }
 
-/**
- * Parser for Kconfig expressions.
- * Converts string expressions to AST and provides dependency analysis.
- * 
- * This implementation matches Kconfiglib's expression handling,
- * particularly the _expr_depends_on function behavior.
- */
+const COMPARISON_RELATIONS: ReadonlyArray<readonly [string, ExprType]> = [
+    ['>=', ExprType.GREATER_EQUAL],
+    ['<=', ExprType.LESS_EQUAL],
+    ['!=', ExprType.UNEQUAL],
+    ['=', ExprType.EQUAL],
+    ['>', ExprType.GREATER],
+    ['<', ExprType.LESS],
+];
+
+const SYMBOL_CHAR_TABLE = new Uint8Array(128);
+const ASCII_WHITESPACE_TABLE = new Uint8Array(128);
+for (let i = 0; i < 128; i++) {
+    const ch = String.fromCharCode(i);
+    if (KCONFIG_SYMBOL_CHARS.test(ch)) {
+        SYMBOL_CHAR_TABLE[i] = 1;
+    }
+    if (/\s/.test(ch)) {
+        ASCII_WHITESPACE_TABLE[i] = 1;
+    }
+}
+
+function isConstY(n?: ExprNode): boolean {
+    return !!n && n.type === ExprType.SYMBOL && n.value === 'y';
+}
+
+function isConstM(n?: ExprNode): boolean {
+    return !!n && n.type === ExprType.SYMBOL && n.value === 'm';
+}
+
+function isConstN(n?: ExprNode): boolean {
+    return !!n && n.type === ExprType.SYMBOL && n.value === 'n';
+}
+
+function isSym(n?: ExprNode, name?: string): boolean {
+    return !!n && n.type === ExprType.SYMBOL && n.value === name;
+}
+
 export class ExpressionParser {
     private pos: number = 0;
     private expr: string = '';
-    
-    /**
-     * Parse a Kconfig expression into an AST.
-     * 
-     * Grammar:
-     * expression   := or_expr
-     * or_expr      := and_expr ('||' and_expr)*
-     * and_expr     := not_expr ('&&' not_expr)*
-     * not_expr     := '!' not_expr | comparison
-     * comparison   := primary (('=' | '!=' | '<' | '<=' | '>' | '>=') primary)?
-     * primary      := '(' expression ')' | SYMBOL | STRING | NUMBER
-     */
+
     parse(expr: string): ExprNode {
         this.expr = expr.trim();
         this.pos = 0;
-        
+
         if (!this.expr) {
-            // Empty expression defaults to 'y' (always true)
+
             return { type: ExprType.SYMBOL, value: 'y' };
         }
-        
+
         const result = this.parseOr();
-        
-        // Ensure we've consumed the entire expression
+
         this.skipWhitespace();
         if (this.pos < this.expr.length) {
             throw new Error(`Unexpected token at position ${this.pos}: ${this.expr.substring(this.pos)}`);
         }
-        
+
         return result;
     }
-    
+
     private parseOr(): ExprNode {
         let left = this.parseAnd();
-        
+
         while (this.consumeToken('||')) {
             const right = this.parseAnd();
             left = { type: ExprType.OR, left, right };
         }
-        
+
         return left;
     }
-    
+
     private parseAnd(): ExprNode {
         let left = this.parseNot();
-        
+
         while (this.consumeToken('&&')) {
             const right = this.parseNot();
             left = { type: ExprType.AND, left, right };
         }
-        
+
         return left;
     }
-    
+
     private parseNot(): ExprNode {
         if (this.consumeToken('!')) {
             return {
@@ -114,37 +127,44 @@ export class ExpressionParser {
         }
         return this.parseComparison();
     }
-    
+
     private parseComparison(): ExprNode {
         const left = this.parsePrimary();
-        
-        // Check for comparison operators
-        if (this.consumeToken('>=')) {
-            return { type: ExprType.GREATER_EQUAL, left, right: this.parsePrimary() };
+
+        this.skipWhitespace();
+        if (this.pos < this.expr.length) {
+            const code = this.expr.charCodeAt(this.pos);
+
+            if (code === 61 || code === 33 || code === 60 || code === 62) {
+
+                for (const [token, type] of COMPARISON_RELATIONS) {
+                    if (this.consumeToken(token)) {
+                        return {
+                            type,
+                            left: this.expectRelationOperand(left, token),
+                            right: this.expectRelationOperand(this.parsePrimary(), token),
+                        };
+                    }
+                }
+            }
         }
-        if (this.consumeToken('<=')) {
-            return { type: ExprType.LESS_EQUAL, left, right: this.parsePrimary() };
-        }
-        if (this.consumeToken('!=')) {
-            return { type: ExprType.UNEQUAL, left, right: this.parsePrimary() };
-        }
-        if (this.consumeToken('=')) {
-            return { type: ExprType.EQUAL, left, right: this.parsePrimary() };
-        }
-        if (this.consumeToken('>')) {
-            return { type: ExprType.GREATER, left, right: this.parsePrimary() };
-        }
-        if (this.consumeToken('<')) {
-            return { type: ExprType.LESS, left, right: this.parsePrimary() };
-        }
-        
+
         return left;
     }
-    
+
+    private expectRelationOperand(node: ExprNode, operator: string): ExprNode {
+        if (node.type === ExprType.SYMBOL || node.type === ExprType.STRING || node.type === ExprType.NUMBER) {
+            return node;
+        }
+        throw new Error(
+            `Relational operand of '${operator}' must be a bare symbol or literal ` +
+            `(Kconfiglib _expect_sym); got ${node.type} at position ${this.pos}`
+        );
+    }
+
     private parsePrimary(): ExprNode {
         this.skipWhitespace();
-        
-        // Parenthesized expression
+
         if (this.expr[this.pos] === '(') {
             this.pos++;
             const node = this.parseOr();
@@ -155,96 +175,128 @@ export class ExpressionParser {
             this.pos++;
             return node;
         }
-        
-        // String literal
+
         if (this.expr[this.pos] === '"') {
             return this.parseString();
         }
-        
-        // Number or symbol
+
         return this.parseSymbolOrNumber();
     }
-    
+
     private parseString(): ExprNode {
         this.pos++; // Skip opening quote
         const start = this.pos;
-        
-        while (this.pos < this.expr.length && this.expr[this.pos] !== '"') {
-            if (this.expr[this.pos] === '\\') {
-                this.pos++; // Skip escape character
+        const expr = this.expr;
+        const len = expr.length;
+        let value: string | null = null;
+
+        while (this.pos < len) {
+            const code = expr.charCodeAt(this.pos);
+            if (code === 34) { // '"'
+                const result = value === null ? expr.slice(start, this.pos) : value;
+                this.pos++; // Skip closing quote
+                return { type: ExprType.STRING, value: result };
+            }
+            if (code === 92) { // '\\'
+                if (this.pos + 1 >= len) {
+                    throw new Error('Unterminated string');
+                }
+                if (value === null) {
+                    value = expr.slice(start, this.pos);
+                }
+                value += expr[this.pos + 1];
+                this.pos += 2;
+                continue;
+            }
+            if (value !== null) {
+                value += expr[this.pos];
             }
             this.pos++;
         }
-        
-        if (this.pos >= this.expr.length) {
-            throw new Error('Unterminated string');
-        }
-        
-        const value = this.expr.substring(start, this.pos);
-        this.pos++; // Skip closing quote
-        
-        return { type: ExprType.STRING, value };
+
+        throw new Error('Unterminated string');
     }
-    
+
     private parseSymbolOrNumber(): ExprNode {
         this.skipWhitespace();
         const start = this.pos;
-        
-        // Match symbol names (alphanumeric, underscore)
-        // Kconfig symbols typically use uppercase, but we support all cases
-        while (this.pos < this.expr.length && 
-               /[A-Za-z0-9_]/.test(this.expr[this.pos])) {
-            this.pos++;
+
+        const expr = this.expr;
+        const len = expr.length;
+        while (this.pos < len) {
+            const code = expr.charCodeAt(this.pos);
+            if (code < 128 && SYMBOL_CHAR_TABLE[code] === 1) {
+                this.pos++;
+            } else {
+                break;
+            }
         }
-        
+
         if (this.pos === start) {
             throw new Error(`Expected symbol or number at position ${this.pos}`);
         }
-        
-        const value = this.expr.substring(start, this.pos);
-        
-        // Check if it's a number
-        if (/^\d+$/.test(value)) {
-            return { type: ExprType.NUMBER, value: parseInt(value, 10) };
+
+        const value = expr.substring(start, this.pos);
+
+        const numeric = ExpressionParser.parseNumericLiteral(value);
+        if (numeric !== null) {
+            return { type: ExprType.NUMBER, value: numeric };
         }
-        
-        // It's a symbol
+
         return { type: ExprType.SYMBOL, value };
     }
-    
-    /**
-     * Check if an expression depends on a symbol.
-     * 
-     * CRITICAL: This matches Kconfiglib's _expr_depends_on behavior:
-     * - NOT operations return false (do not create dependency)
-     * - This is key to proper indentation behavior
-     */
-    exprDependsOn(expr: ExprNode, symbol: string): boolean {
-        // Helpers for constant detection
-        const isConstY = (n?: ExprNode) => !!n && (n.type === ExprType.SYMBOL && n.value === 'y');
-        const isConstM = (n?: ExprNode) => !!n && (n.type === ExprType.SYMBOL && n.value === 'm');
-        const isConstN = (n?: ExprNode) => !!n && (n.type === ExprType.SYMBOL && n.value === 'n');
-        const isSym = (n?: ExprNode, name?: string) => !!n && n.type === ExprType.SYMBOL && n.value === name;
 
+    private static parseNumericLiteral(value: string): number | null {
+        if (value === '') {
+            return null;
+        }
+        const sign = value.startsWith('-') ? -1 : 1;
+        const unsigned = (value[0] === '+' || value[0] === '-') ? value.substring(1) : value;
+        if (unsigned === '') {
+            return null;
+        }
+        const firstCode = unsigned.charCodeAt(0);
+        if (firstCode < 48 || firstCode > 57) {
+            return null;
+        }
+        if (/^0[xX][0-9a-fA-F]+$/.test(unsigned)) {
+            return sign * parseInt(unsigned.substring(2), 16);
+        }
+        if (/^0[bB][01]+$/.test(unsigned)) {
+            return sign * parseInt(unsigned.substring(2), 2);
+        }
+        if (/^0[oO][0-7]+$/.test(unsigned)) {
+            return sign * parseInt(unsigned.substring(2), 8);
+        }
+        if (/^0+$/.test(unsigned)) {
+            return 0;
+        }
+        if (/^[1-9][0-9]*$/.test(unsigned)) {
+            return sign * parseInt(unsigned, 10);
+        }
+        return null;
+    }
+
+    exprDependsOn(expr: ExprNode, symbol: string): boolean {
         switch (expr.type) {
             case ExprType.SYMBOL:
                 return expr.value === symbol;
 
             case ExprType.AND:
-                // Only AND chain contributes dependency
+
                 return (expr.left ? this.exprDependsOn(expr.left, symbol) : false) ||
                        (expr.right ? this.exprDependsOn(expr.right, symbol) : false);
 
             case ExprType.OR:
-                // OR never creates dependency in Kconfiglib semantics
+
                 return false;
 
             case ExprType.NOT:
-                // NOT never creates dependency
+
                 return false;
 
             case ExprType.EQUAL: {
-                // A = y/m or y/m = A
+
                 const L = expr.left, R = expr.right;
                 if (isSym(L, symbol) && (isConstY(R) || isConstM(R))) return true;
                 if (isSym(R, symbol) && (isConstY(L) || isConstM(L))) return true;
@@ -252,10 +304,10 @@ export class ExpressionParser {
             }
 
             case ExprType.UNEQUAL: {
-                // A != n or n != A
+
                 const L = expr.left, R = expr.right;
-                if (isSym(L, symbol) && isConstN(R)) return true;
-                if (isSym(R, symbol) && isConstN(L)) return true;
+                if (isSym(L, symbol) && (isConstN(R) || isConstY(R))) return true;
+                if (isSym(R, symbol) && (isConstN(L) || isConstY(L))) return true;
                 return false;
             }
 
@@ -271,90 +323,41 @@ export class ExpressionParser {
                 return false;
         }
     }
-    
-    /**
-     * Check if an expression is a pure negation (e.g., !A or !A && !B).
-     * Used to determine if an if block should be flattened.
-     */
-    isPureNegation(expr: ExprNode): boolean {
-        switch (expr.type) {
-            case ExprType.NOT:
-                return true;
-                
-            case ExprType.AND:
-                // All operands must be negations
-                return (expr.left ? this.isPureNegation(expr.left) : true) &&
-                       (expr.right ? this.isPureNegation(expr.right) : true);
-                       
-            default:
-                return false;
-        }
-    }
-    
-    /**
-     * Convert an expression node back to string (for debugging).
-     */
-    toString(expr: ExprNode): string {
-        switch (expr.type) {
-            case ExprType.SYMBOL:
-                return expr.value as string;
-            case ExprType.STRING:
-                return `"${expr.value}"`;
-            case ExprType.NUMBER:
-                return expr.value!.toString();
-            case ExprType.NOT:
-                return `!${expr.left ? this.toString(expr.left) : ''}`;
-            case ExprType.AND:
-                return `(${expr.left ? this.toString(expr.left) : ''} && ${expr.right ? this.toString(expr.right) : ''})`;
-            case ExprType.OR:
-                return `(${expr.left ? this.toString(expr.left) : ''} || ${expr.right ? this.toString(expr.right) : ''})`;
-            case ExprType.EQUAL:
-                return `${expr.left ? this.toString(expr.left) : ''} = ${expr.right ? this.toString(expr.right) : ''}`;
-            case ExprType.UNEQUAL:
-                return `${expr.left ? this.toString(expr.left) : ''} != ${expr.right ? this.toString(expr.right) : ''}`;
-            case ExprType.LESS:
-                return `${expr.left ? this.toString(expr.left) : ''} < ${expr.right ? this.toString(expr.right) : ''}`;
-            case ExprType.LESS_EQUAL:
-                return `${expr.left ? this.toString(expr.left) : ''} <= ${expr.right ? this.toString(expr.right) : ''}`;
-            case ExprType.GREATER:
-                return `${expr.left ? this.toString(expr.left) : ''} > ${expr.right ? this.toString(expr.right) : ''}`;
-            case ExprType.GREATER_EQUAL:
-                return `${expr.left ? this.toString(expr.left) : ''} >= ${expr.right ? this.toString(expr.right) : ''}`;
-            default:
-                return '';
-        }
-    }
-    
+
     private consumeToken(token: string): boolean {
         this.skipWhitespace();
-        
+
         if (this.pos + token.length > this.expr.length) {
             return false;
         }
-        
-        // Check if the token matches at current position
+
         for (let i = 0; i < token.length; i++) {
             if (this.expr[this.pos + i] !== token[i]) {
                 return false;
             }
         }
-        
-        // Make sure it's not part of a longer token (e.g., "=" vs "==")
-        // This is especially important for operators
+
         if (token === '=' || token === '!' || token === '<' || token === '>') {
             const nextChar = this.expr[this.pos + token.length];
-            if (nextChar === '=' || (token === '<' && nextChar === '=') || (token === '>' && nextChar === '=')) {
+            if (nextChar === '=') {
                 return false;
             }
         }
-        
+
         this.pos += token.length;
         return true;
     }
-    
+
     private skipWhitespace(): void {
-        while (this.pos < this.expr.length && /\s/.test(this.expr[this.pos])) {
-            this.pos++;
+        const expr = this.expr;
+        const len = expr.length;
+        while (this.pos < len) {
+            const code = expr.charCodeAt(this.pos);
+            if (code < 128 ? ASCII_WHITESPACE_TABLE[code] === 1 : /\s/.test(expr[this.pos])) {
+                this.pos++;
+            } else {
+                break;
+            }
         }
     }
 }

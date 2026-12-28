@@ -1,0 +1,38 @@
+
+mainmenu "Clamp Restore Test"
+
+config DEP_GATE
+	bool "Dep gate"
+	default y
+	help
+	  Master switch for the clamp/restore regression test.
+
+config RESTORED_INT
+	int "Restored int"
+	depends on DEP_GATE
+	help
+	  No explicit default: the valueless fallback ("") must survive a gate toggle.
+
+config RESTORED_HEX
+	hex "Restored hex"
+	depends on DEP_GATE
+	help
+	  No explicit default: the valueless fallback ("") must survive a gate toggle.
+
+config RESTORED_STRING
+	string "Restored string"
+	depends on DEP_GATE
+	help
+	  No explicit default: the type fallback ("") must survive a gate toggle.
+
+CLAMP_UINT16_MAX := 65535
+
+config MACRO_BOUNDED
+	int "Macro bounded"
+	range 0 $(CLAMP_UINT16_MAX)
+	default 70000
+	help
+	  Out-of-range default (70000) against a macro bound. The official
+	  kconfiglib clamps it to 65535, so the written line must be
+	  CONFIG_MACRO_BOUNDED=65535. If the macro bound is not expanded, the
+	  clamp has no upper limit to apply and 70000 is written instead.

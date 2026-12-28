@@ -1,13 +1,11 @@
 mainmenu "Simple if Condition Test"
 
-# Main switch
 config ENABLE_FEATURE
     bool "Enable Feature"
     default n
     help
       This is a main switch to control the visibility of features below.
 
-# Simple if block test
 if ENABLE_FEATURE
 
 config FEATURE_ITEM1
@@ -31,14 +29,12 @@ config FEATURE_ITEM3
 
 endif
 
-# Independent config item (always visible)
 config ALWAYS_VISIBLE
     bool "Always Visible Item"
     default y
     help
       This configuration item is always visible, not dependent on any condition.
 
-# Second if block test
 config ANOTHER_SWITCH
     bool "Another Switch"
     default n

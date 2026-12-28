@@ -2,9 +2,9 @@
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
  You may obtain a copy of the License at
- 
+
     http://www.apache.org/licenses/LICENSE-2.0
- 
+
  Unless required by applicable law or agreed to in writing, software
  distributed under the License is distributed on an "AS IS" BASIS,
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -13,22 +13,29 @@
 -->
 
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, ref, watch, onBeforeUnmount } from "vue";
 import { storeToRefs } from "pinia";
 import { useMenuconfigStore } from "../../store";
-import { Menu, menuType } from "../../../../menuconfig/Menu";
+import { Menu } from "../../../../menuconfig/Menu";
 import TableRow from "./components/TableRow.vue";
-import ConfirmDialog from "./components/ConfirmDialog.vue";
-import { t } from "../../i18n";
-import type { DisplayRow, RowType } from "./types";
+import ConfirmDialog from "../shared/ConfirmDialog.vue";
+import { t, describeInitFailure } from "../../i18n";
+import type { DisplayRow } from "./types";
+import { isSearchActive } from "../shared/searchKeyword";
 import { IconChevronDown, IconChevronUp, IconEyeClosed } from "@iconify-prerendered/vue-codicon";
+import {
+  buildDisplayRowsDirectly,
+  isMainMenu,
+} from "./menuconfigLogic";
 
 const store = useMenuconfigStore();
 const { textDictionary, colorThemeKind } = storeToRefs(store);
 
-onMounted(() => {
-  store.requestInitValues();
-});
+const treeVersion = computed(() => (store as { treeVersion?: number }).treeVersion ?? 0);
+
+const failureText = computed(() =>
+  describeInitFailure(store.initialLoadFailure.reason, store.initialLoadFailure.detail)
+);
 
 const searchKeyword = computed({
   get: () => store.searchString,
@@ -37,31 +44,138 @@ const searchKeyword = computed({
   }
 });
 
-const visibleTree = computed(() => filterItemsByVisibility(store.items));
-
-const filteredTree = computed(() => {
-  const tree = visibleTree.value;
-  const search = searchKeyword.value;
-  if (search !== "") {
-    const searchStrMatch = /^(?:CONFIG_)?(.+)/.exec(search);
-    const normalized =
-      searchStrMatch && searchStrMatch.length > 1
-        ? searchStrMatch[1].toLowerCase()
-        : search.toLowerCase();
-    return filterItems(tree, normalized);
-  }
-  return tree;
-});
-
-const choiceChildNames = computed(() => collectChoiceChildNames(visibleTree.value));
+const searchActive = computed(() => isSearchActive(searchKeyword.value));
 
 const displayRows = computed<DisplayRow[]>(() => {
-  const acc: DisplayRow[] = [];
-  buildRows(filteredTree.value, 0, [], false, acc, choiceChildNames.value);
-  return acc;
+  void treeVersion.value;
+  return buildDisplayRowsDirectly(store.items, searchKeyword.value);
 });
 
-const mainTitle = computed(() => deriveTitle(store.items));
+const VIRTUAL_SCROLL_THRESHOLD = 200;
+const ESTIMATED_ROW_HEIGHT = 40;
+const VIRTUAL_OVERSCAN = 25;
+
+const tableBodyRef = ref<HTMLElement | null>(null);
+const scrollTop = ref(0);
+const viewportHeight = ref(0);
+let scrollRafId: number | null = null;
+
+function syncViewportHeight() {
+  viewportHeight.value = tableBodyRef.value?.clientHeight ?? 0;
+}
+
+function onTableBodyScroll() {
+  const el = tableBodyRef.value;
+  if (!el) {
+    return;
+  }
+  if (typeof requestAnimationFrame !== "function") {
+    scrollTop.value = el.scrollTop;
+    return;
+  }
+  if (scrollRafId !== null) {
+    return;
+  }
+  scrollRafId = requestAnimationFrame(() => {
+    scrollRafId = null;
+    if (tableBodyRef.value) {
+      scrollTop.value = tableBodyRef.value.scrollTop;
+    }
+  });
+}
+
+watch(
+  searchKeyword,
+  (keyword) => {
+    if (isSearchActive(keyword)) {
+      if (tableBodyRef.value) {
+        tableBodyRef.value.scrollTop = 0;
+      }
+      scrollTop.value = 0;
+    }
+  },
+  { flush: "post" }
+);
+
+watch(
+  () => displayRows.value.length,
+  (nextLength) => {
+    const el = tableBodyRef.value;
+    const domScrollTop = el?.scrollTop ?? 0;
+    const maxScrollTop = Math.max(0, nextLength * ESTIMATED_ROW_HEIGHT - viewportHeight.value);
+    const clampedTop = Math.min(domScrollTop, maxScrollTop);
+    if (el && el.scrollTop !== clampedTop) {
+      el.scrollTop = clampedTop;
+    }
+    scrollTop.value = clampedTop;
+  },
+  { flush: "post" }
+);
+
+watch(
+  tableBodyRef,
+  (el, _prev, onCleanup) => {
+    if (!el) {
+      viewportHeight.value = 0;
+      return;
+    }
+    syncViewportHeight();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(() => {
+        syncViewportHeight();
+      });
+      observer.observe(el);
+      onCleanup(() => observer.disconnect());
+    } else if (typeof window !== "undefined") {
+      window.addEventListener("resize", syncViewportHeight);
+      onCleanup(() => window.removeEventListener("resize", syncViewportHeight));
+    }
+  },
+  { flush: "post" }
+);
+
+onBeforeUnmount(() => {
+  if (scrollRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(scrollRafId);
+    scrollRafId = null;
+  }
+});
+
+const isVirtualized = computed(
+  () => displayRows.value.length > VIRTUAL_SCROLL_THRESHOLD && viewportHeight.value > 0
+);
+
+const virtualRange = computed(() => {
+  const total = displayRows.value.length;
+  if (!isVirtualized.value) {
+    return { start: 0, end: total, topSpacer: 0, bottomSpacer: 0 };
+  }
+  const visibleCount = Math.ceil(viewportHeight.value / ESTIMATED_ROW_HEIGHT);
+  const rawStart = Math.floor(scrollTop.value / ESTIMATED_ROW_HEIGHT) - VIRTUAL_OVERSCAN;
+  const maxStart = Math.max(0, total - visibleCount);
+  const start = Math.max(0, Math.min(rawStart, maxStart));
+  const end = Math.min(total, start + visibleCount + VIRTUAL_OVERSCAN * 2);
+  return {
+    start,
+    end,
+    topSpacer: start * ESTIMATED_ROW_HEIGHT,
+    bottomSpacer: Math.max(0, total - end) * ESTIMATED_ROW_HEIGHT,
+  };
+});
+
+const visibleRows = computed<DisplayRow[]>(() => {
+  const rows = displayRows.value;
+  if (!isVirtualized.value) {
+    return rows;
+  }
+  const { start, end } = virtualRange.value;
+  return rows.slice(start, end);
+});
+
+const mainTitle = computed(() => {
+  void treeVersion.value;
+  return deriveTitle(store.items);
+});
 
 const themeClass = computed(() => (colorThemeKind.value === "light" ? "theme-light" : "theme-dark"));
 
@@ -80,218 +194,6 @@ function deriveTitle(items: Menu[]): string {
   return items[0]?.title || "Kconfig Configuration";
 }
 
-function filterItems(items: Menu[], searchString: string) {
-  const filteredItems: Menu[] = [];
-  items.forEach((item) => {
-    if (item.isVisible) {
-      if (
-        item.isVisible &&
-        item.name &&
-        item.name.toLowerCase().indexOf(searchString) >= 0
-      ) {
-        filteredItems.push(item);
-      } else if (
-        item.isVisible &&
-        item.title &&
-        item.title.toLowerCase().indexOf(searchString) >= 0
-      ) {
-        filteredItems.push(item);
-      } else {
-        const filteredChildren = filterItems(item.children, searchString);
-        if (filteredChildren.length > 0) {
-          const newItem = Object.assign({}, item);
-          newItem.children = filteredChildren;
-          filteredItems.push(newItem);
-        }
-      }
-    }
-  });
-  return filteredItems;
-}
-
-function filterItemsByVisibility(items: Menu[]): Menu[] {
-  const visibleItems: Menu[] = [];
-
-  items.forEach((item) => {
-    const cloned = { ...item };
-    const filteredChildren = item.children
-      ? filterItemsByVisibility(item.children)
-      : [];
-
-    const isImplicitContainer =
-      item.isImplicitContainer &&
-      item.isContainerVisible === true &&
-      item.isVisible === false;
-
-    if (isImplicitContainer) {
-      visibleItems.push(...filteredChildren);
-      return;
-    }
-
-    const isMainMenu = item.isMainMenu === true;
-    const isVisible = item.isVisible !== false;
-    const isContainer = item.isContainerVisible === true;
-
-    if (item.children && item.children.length > 0) {
-      if (!isVisible && !isContainer && !isMainMenu) {
-        return;
-      }
-
-      if (filteredChildren.length === 0 && !isVisible && !isMainMenu) {
-        return;
-      }
-
-      cloned.children = filteredChildren;
-      visibleItems.push(cloned);
-      return;
-    }
-
-    if (isVisible) {
-      cloned.children = [];
-      visibleItems.push(cloned);
-    }
-  });
-
-  return visibleItems;
-}
-
-function buildRows(
-  items: Menu[],
-  level: number,
-  ancestors: string[],
-  ancestorCollapsed: boolean,
-  acc: DisplayRow[],
-  choiceChildren: Set<string>
-) {
-  items.forEach((item, index) => {
-    const isRootMainMenu = level === 0 && isMainMenu(item);
-    if (isRootMainMenu) {
-      if (item.children && item.children.length > 0) {
-        buildRows(item.children, level, ancestors, ancestorCollapsed, acc, choiceChildren);
-      }
-      return;
-    }
-
-    if (item.name && choiceChildren.has(item.name) && item.type !== menuType.choice) {
-      return;
-    }
-
-    const id = item.id || `${item.name || "config"}-${level}-${index}`;
-    const type = getRowType(item);
-    const collapsed = type === "menu" ? computeCollapsed(item) : false;
-    const hidden = ancestorCollapsed;
-
-    const row: DisplayRow = {
-      id,
-      item,
-      level,
-      type,
-      ancestors: [...ancestors],
-      collapsed,
-      hidden,
-      hasChildren: false,
-    };
-    acc.push(row);
-
-    const beforeChildrenLength = acc.length;
-    const childAncestors = type === "menu" ? [...ancestors, id] : ancestors;
-    const nextAncestorCollapsed = ancestorCollapsed || (type === "menu" ? collapsed : false);
-
-    if (item.children && item.children.length > 0) {
-      if (type === "menu") {
-        buildRows(
-          item.children,
-          level + 1,
-          childAncestors,
-          nextAncestorCollapsed,
-          acc,
-          choiceChildren
-        );
-      } else if (type !== "choice") {
-        buildRows(
-          item.children,
-          level + 1,
-          ancestors,
-          ancestorCollapsed,
-          acc,
-          choiceChildren
-        );
-      }
-    }
-
-    if (type === "menu") {
-      row.hasChildren = acc.length > beforeChildrenLength;
-    }
-  });
-}
-
-function collectChoiceChildNames(items: Menu[], set: Set<string> = new Set()): Set<string> {
-  items.forEach(item => {
-    if (item.type === menuType.choice && item.children) {
-      item.children.forEach(child => {
-        if (child.name) {
-          set.add(child.name);
-        }
-      });
-    }
-    if (item.children && item.children.length > 0) {
-      collectChoiceChildNames(item.children, set);
-    }
-  });
-  return set;
-}
-
-function getRowType(item: Menu): RowType {
-  if (item.type === menuType.choice) {
-    return "choice";
-  }
-
-  if (item.type === menuType.menu || item.isMenuconfig) {
-    return "menu";
-  }
-
-  switch (item.type) {
-    case menuType.bool:
-      return "bool";
-    case menuType.tristate:
-      return "tristate";
-    case menuType.string:
-      return "string";
-    case menuType.int:
-      return "int";
-    case menuType.hex:
-      return "hex";
-    case menuType.comment:
-      return "comment";
-    default:
-      return item.type === "comment" ? "comment" : "other";
-  }
-}
-
-function computeCollapsed(item: Menu): boolean {
-  if (isMainMenu(item)) {
-    return false;
-  }
-  if (item.isMenuconfig && item.value === true) {
-    return false;
-  }
-  if (typeof item.isCollapsed === "boolean") {
-    return item.isCollapsed;
-  }
-  return item.type === menuType.menu || item.isMenuconfig ? true : false;
-}
-
-function isMainMenu(item: Menu): boolean {
-  if (item.isMainMenu === true) {
-    return true;
-  }
-  const id = item.id || "";
-  if (typeof id === "string" && id.startsWith("mainmenu-")) {
-    return true;
-  }
-  return item.name === "__MAINMENU__";
-}
-
 function handleCollapseUpdate(id: string, value: boolean) {
   store.setMenuCollapseById(id, value);
 }
@@ -299,6 +201,21 @@ function handleCollapseUpdate(id: string, value: boolean) {
 
 <template>
   <div class="modern-app" :class="themeClass">
+
+    <div
+      v-if="store.initialLoadDone"
+      data-testid="kconfig-ready"
+      style="display: none"
+    ></div>
+
+    <div
+      v-if="store.initialChunksIncomplete && !store.initialLoadFailed"
+      class="chunks-warning"
+      data-testid="initial-chunks-warning"
+      role="status"
+    >
+      {{ t('init.chunksIncomplete') }}
+    </div>
     <header class="modern-header">
       <div class="header-left">
         <h1 class="header-title">{{ mainTitle }}</h1>
@@ -313,10 +230,12 @@ function handleCollapseUpdate(id: string, value: boolean) {
           />
           <div class="toolbar-divider" />
           <div class="toolbar-group">
+
             <button
               class="toolbar-button"
               type="button"
               @click="store.expandAllMenus"
+              :disabled="searchActive"
               :title="t('toolbar.expandAll')"
             >
               <IconChevronDown />
@@ -325,6 +244,7 @@ function handleCollapseUpdate(id: string, value: boolean) {
               class="toolbar-button"
               type="button"
               @click="store.collapseAllMenus"
+              :disabled="searchActive"
               :title="t('toolbar.collapseAll')"
             >
               <IconChevronUp />
@@ -356,21 +276,38 @@ function handleCollapseUpdate(id: string, value: boolean) {
       </div>
     </header>
 
-    <div class="table-wrapper">
+    <div v-if="!store.initialLoadFailed" class="table-wrapper">
       <div class="table-header">
         <div class="table-header-cell property-col">Property</div>
         <div class="table-header-cell value-col">Value</div>
       </div>
-      <div class="table-body">
+      <div ref="tableBodyRef" class="table-body" @scroll="onTableBodyScroll">
+        <div
+          v-if="virtualRange.topSpacer > 0"
+          class="virtual-spacer"
+          :style="{ height: `${virtualRange.topSpacer}px` }"
+          aria-hidden="true"
+        />
         <TableRow
-          v-for="row in displayRows"
+          v-for="row in visibleRows"
           :key="row.id"
           :row="row"
           :collapsed="row.collapsed"
           :hidden="row.hidden"
+          :tree-version="treeVersion"
           @update-collapse="handleCollapseUpdate"
         />
+        <div
+          v-if="virtualRange.bottomSpacer > 0"
+          class="virtual-spacer"
+          :style="{ height: `${virtualRange.bottomSpacer}px` }"
+          aria-hidden="true"
+        />
       </div>
+    </div>
+    <div v-else class="init-failure" role="alert">
+      <h2>{{ t('init.failed.title') }}</h2>
+      <p>{{ failureText }}</p>
     </div>
 
     <ConfirmDialog
@@ -397,7 +334,6 @@ function handleCollapseUpdate(id: string, value: boolean) {
 
 <style scoped lang="scss">
 @import "../../../commons/commons.scss";
-
 
 .modern-app {
   display: flex;
@@ -463,6 +399,14 @@ function handleCollapseUpdate(id: string, value: boolean) {
   background-color: var(--bg-secondary);
   border-bottom: 1px solid var(--border-color);
   gap: 16px;
+}
+
+.chunks-warning {
+  padding: 6px 20px;
+  font-size: 12px;
+  color: var(--vscode-editorWarning-foreground, #cca700);
+  background-color: var(--vscode-editorWarning-background, rgba(204, 167, 0, 0.12));
+  border-bottom: 1px solid var(--vscode-editorWarning-foreground, rgba(204, 167, 0, 0.4));
 }
 
 .header-left {
@@ -537,10 +481,15 @@ function handleCollapseUpdate(id: string, value: boolean) {
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
-.toolbar-button:hover,
-.toolbar-button:focus-visible {
+.toolbar-button:hover:not(:disabled),
+.toolbar-button:focus-visible:not(:disabled) {
   background-color: var(--bg-hover);
   border-color: var(--border-color);
+}
+
+.toolbar-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .header-right {
@@ -620,5 +569,31 @@ function handleCollapseUpdate(id: string, value: boolean) {
   overflow-y: auto;
   background-color: var(--bg-primary);
   min-height: 0;
+}
+
+.virtual-spacer {
+  flex-shrink: 0;
+  width: 100%;
+  pointer-events: none;
+}
+
+.init-failure {
+  margin: 2.5rem auto;
+  max-width: 560px;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100);
+  background-color: var(--vscode-inputValidation-errorBackground, rgba(190, 17, 0, 0.1));
+
+  h2 {
+    margin: 0 0 0.5rem;
+    font-size: 14px;
+    color: var(--vscode-errorForeground, #f48771);
+  }
+
+  p {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
 }
 </style>

@@ -1,0 +1,3 @@
+config SUB_ITEM
+    bool "Item from the sourced sub/Kconfig"
+    default y

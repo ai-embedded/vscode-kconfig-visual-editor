@@ -1,0 +1,88 @@
+
+menu "Select Cycle Fixtures"
+
+config CYC_A
+    bool "Cycle A"
+    default n
+    select CYC_B
+
+config CYC_B
+    bool "Cycle B"
+    default n
+    select CYC_A
+
+config RING_A
+    bool "Ring A"
+    default n
+    select RING_B
+
+config RING_B
+    bool "Ring B"
+    default n
+    select RING_C
+
+config RING_C
+    bool "Ring C"
+    default n
+    select RING_D
+
+config RING_D
+    bool "Ring D"
+    default n
+    select RING_A
+
+config SELF_A
+    bool "Self A"
+    default n
+    select SELF_A
+
+config DIA_A
+    bool "Diamond A"
+    default n
+    select DIA_B
+    select DIA_C
+
+config DIA_B
+    bool "Diamond B"
+    default n
+    select DIA_D
+
+config DIA_C
+    bool "Diamond C"
+    default n
+    select DIA_D
+
+config DIA_D
+    bool "Diamond D"
+    default n
+
+config CHAIN_A
+    bool "Chain A"
+    default n
+    select CHAIN_B
+
+config CHAIN_B
+    bool "Chain B"
+    default n
+    select CHAIN_C
+
+config CHAIN_C
+    bool "Chain C"
+    default n
+
+config DRV_A
+    bool "Driver A"
+    default n
+    select DCY_A
+
+config DCY_A
+    bool "Deselect Cycle A"
+    default n
+    select DCY_B
+
+config DCY_B
+    bool "Deselect Cycle B"
+    default n
+    select DCY_A
+
+endmenu

@@ -2,9 +2,9 @@
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
  You may obtain a copy of the License at
- 
+
     http://www.apache.org/licenses/LICENSE-2.0
- 
+
  Unless required by applicable law or agreed to in writing, software
  distributed under the License is distributed on an "AS IS" BASIS,
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -30,7 +30,6 @@ interface TreeItem {
 const props = defineProps<{
   item: TreeItem;
   level: number;
-  openStates: Record<string, boolean>;
 }>();
 
 const emit = defineEmits<{
@@ -39,7 +38,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useMenuconfigStore();
-const selectedMenu = computed(() => store.selectedMenu);
+const isSelected = computed(() => store.selectedMenu === props.item.value);
 
 const hasChildren = computed(() => {
   if (props.item.hasChildren) {
@@ -50,7 +49,7 @@ const hasChildren = computed(() => {
 
 function toggleItem(event: Event) {
   event.stopPropagation();
-  // Prevent mainmenu from being collapsed
+
   if (props.item.isMainMenu) return;
   if (hasChildren.value) {
     emit('toggle', props.item);
@@ -58,25 +57,60 @@ function toggleItem(event: Event) {
 }
 
 function selectItem() {
+  if (isSelected.value && canToggle.value) {
+    emit('toggle', props.item);
+    return;
+  }
   emit('select', props.item.value);
 }
 
-// Calculate padding based on level
+const canToggle = computed(() => hasChildren.value && !props.item.isMainMenu);
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+    event.preventDefault();
+    selectItem();
+    return;
+  }
+  if (event.key === 'ArrowRight') {
+    if (canToggle.value && !props.item.open) {
+      event.preventDefault();
+      emit('toggle', props.item);
+    }
+    return;
+  }
+  if (event.key === 'ArrowLeft') {
+    if (canToggle.value && props.item.open) {
+      event.preventDefault();
+      emit('toggle', props.item);
+    }
+  }
+}
+
 const paddingLeft = computed(() => `${props.level * 20 + 8}px`);
 </script>
 
 <template>
-  <li class="tree-node">
-    <div 
-      class="tree-node-content" 
-      :class="{ 
+
+  <li
+    class="tree-node"
+    role="treeitem"
+    :aria-level="level + 1"
+    :aria-expanded="canToggle ? item.open : undefined"
+    :aria-selected="isSelected"
+  >
+    <div
+      class="tree-node-content"
+      :class="{
         'has-children': hasChildren,
-        'selected': selectedMenu === item.value 
+        'selected': isSelected
       }"
       :style="{ paddingLeft }"
+      tabindex="0"
       @click="selectItem"
+      @keydown="onKeydown"
     >
-      <!-- 展开/折叠箭头 (mainmenu 不显示) -->
+
       <div
         v-if="hasChildren && !item.isMainMenu"
         class="tree-node-toggle"
@@ -97,21 +131,18 @@ const paddingLeft = computed(() => `${props.level * 20 + 8}px`);
         </svg>
       </div>
       <div v-else-if="!hasChildren || item.isMainMenu" class="tree-node-toggle-placeholder"></div>
-      
-      <!-- 菜单标签 -->
+
       <div class="tree-node-label">
         {{ item.label }}
       </div>
     </div>
-    
-    <!-- 递归渲染子节点 -->
-    <ul v-if="hasChildren && item.open" class="tree-node-children">
+
+    <ul v-if="hasChildren && item.open" class="tree-node-children" role="group">
       <TreeNode
         v-for="child in item.subItems"
         :key="child.id"
         :item="child"
         :level="level + 1"
-        :open-states="openStates"
         @toggle="$emit('toggle', $event)"
         @select="$emit('select', $event)"
       />
@@ -173,7 +204,6 @@ const paddingLeft = computed(() => `${props.level * 20 + 8}px`);
   background-color: var(--vscode-toolbar-activeBackground);
 }
 
-/* 箭头图标样式 */
 .chevron-icon {
   transition: transform 0.2s ease;
   color: var(--vscode-icon-foreground);
@@ -184,7 +214,6 @@ const paddingLeft = computed(() => `${props.level * 20 + 8}px`);
   opacity: 1;
 }
 
-/* 展开状态的箭头 - 向下旋转90度 */
 .chevron-icon.rotated {
   transform: rotate(90deg);
 }
@@ -210,18 +239,15 @@ const paddingLeft = computed(() => `${props.level * 20 + 8}px`);
   padding: 0;
 }
 
-/* 为不同层级添加细微的视觉层次 */
 .tree-node-content.has-children {
   font-weight: 500;
 }
 
-/* 焦点状态 */
 .tree-node-content:focus {
   outline: 1px solid var(--vscode-focusBorder);
   outline-offset: -1px;
 }
 
-/* 禁用状态的处理 */
 .tree-node-toggle-placeholder {
   opacity: 0;
 }

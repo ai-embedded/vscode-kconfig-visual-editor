@@ -2,7 +2,7 @@
   "name": "kconfig-visual-editor",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.4.0",
+  "version": "1.0.0",
   "license": "Apache-2.0",
   "publisher": "flyingcys",
   "icon": "resources/icons/install-complete.png",
@@ -13,27 +13,53 @@
   "engines": {
     "vscode": "^1.60.0"
   },
+  "capabilities": {
+    "virtualWorkspaces": false
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/ai-embedded/vscode-kconfig-visual-editor.git"
   },
+  "bugs": {
+    "url": "https://github.com/ai-embedded/vscode-kconfig-visual-editor/issues"
+  },
+  "qna": false,
   "categories": [
     "Programming Languages",
-    "Snippets",
-    "Linters"
+    "Snippets"
   ],
   "keywords": [
     "kconfig",
     "menuconfig",
-    "kernel",
-    "configuration",
-    "build system",
+    "esp-idf",
+    "espidf",
+    "esp32",
+    "zephyr",
+    "rt-thread",
+    "rtthread",
+    "rtos",
+    "sdkconfig",
+    "rtconfig",
+    "defconfig",
+    "prj.conf",
     "linux",
-    "embedded"
+    "kernel",
+    "embedded",
+    "iot",
+    "configuration",
+    "build system"
   ],
   "activationEvents": [
     "onLanguage:kconfig",
-    "onCommand:kconfig.menuconfig.start"
+    "onCommand:kconfig.menuconfig.start",
+    "onCommand:kconfig.saveDefconfig",
+    "onCommand:kconfig.showLog",
+    "onWebviewPanel:kconfig-menuconfig",
+    "workspaceContains:CMakeLists.txt",
+    "workspaceContains:.west/config",
+    "workspaceContains:sdkconfig",
+    "workspaceContains:rtconfig.py",
+    "workspaceContains:Kconfig"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -45,13 +71,15 @@
           "kconfig"
         ],
         "extensions": [
-          "Kconfig",
-          "Kconfig.*"
+          "Kconfig"
         ],
         "filenames": [
           "Kconfig",
           "Kconfig.projbuild",
           "Kconfig.in"
+        ],
+        "filenamePatterns": [
+          "Kconfig.*"
         ],
         "configuration": "./kconfig-language-configuration.json"
       }
@@ -80,29 +108,38 @@
         }
       },
       {
+        "command": "kconfig.menuconfig.reload",
+        "title": "%command.menuconfig.reload%"
+      },
+      {
         "command": "kconfig.saveDefconfig",
         "title": "%command.saveDefconfig%",
+        "category": "Kconfig"
+      },
+      {
+        "command": "kconfig.showLog",
+        "title": "%command.showLog%",
         "category": "Kconfig"
       }
     ],
     "menus": {
       "explorer/context": [
         {
-          "when": "resourceFilename == Kconfig || resourceFilename =~ /^Kconfig\\..*$/",
+          "when": "resourceFilename == Kconfig || resourceFilename =~ /^Kconfig\\..*$/ || resourceFilename == sdkconfig || resourceFilename =~ /^sdkconfig\\..*$/ || resourceFilename == prj.conf || resourceFilename == .config || resourceFilename == rtconfig.h || (kconfig.sdkDetected && (!resourceSet || explorerResourceIsRoot))",
           "command": "kconfig.menuconfig.start",
           "group": "z_kconfig"
         }
       ],
       "editor/context": [
         {
-          "when": "resourceLangId == kconfig",
+          "when": "resourceLangId == kconfig || resourceFilename == sdkconfig || resourceFilename =~ /^sdkconfig\\..*$/ || resourceFilename == prj.conf || resourceFilename == .config || resourceFilename == rtconfig.h",
           "command": "kconfig.menuconfig.start",
           "group": "z_kconfig"
         }
       ],
       "editor/title": [
         {
-          "when": "resourceLangId == kconfig",
+          "when": "resourceLangId == kconfig || resourceFilename == sdkconfig || resourceFilename =~ /^sdkconfig\\..*$/ || resourceFilename == prj.conf || resourceFilename == .config || resourceFilename == rtconfig.h",
           "command": "kconfig.menuconfig.start",
           "group": "navigation"
         }
@@ -112,12 +149,6 @@
       "type": "object",
       "title": "%configuration.title%",
       "properties": {
-        "kconfig.enableValidation": {
-          "scope": "resource",
-          "type": "boolean",
-          "default": true,
-          "description": "%config.enableValidation%"
-        },
         "kconfig.autoHeaderPath": {
           "scope": "resource",
           "type": "string",
@@ -128,26 +159,63 @@
           "scope": "window",
           "type": "string",
           "default": "default",
-          "enum": ["default", "modern"],
+          "enum": [
+            "default",
+            "modern"
+          ],
           "enumDescriptions": [
             "%config.uiTheme.default%",
             "%config.uiTheme.modern%"
           ],
           "description": "%config.uiTheme%"
         },
-        "kconfig.rtThread.pkgsDir": {
+        "kconfig.autoOpen.enabled": {
           "scope": "window",
+          "type": "boolean",
+          "default": false,
+          "description": "%config.autoOpen.enabled%"
+        },
+        "kconfig.rtThread.rttRoot": {
+          "scope": "resource",
+          "type": "string",
+          "default": "",
+          "order": 49,
+          "markdownDescription": "%config.rtThread.rttRoot%"
+        },
+        "kconfig.rtThread.pkgsDir": {
+          "scope": "resource",
           "type": "string",
           "default": "~/.env/packages",
           "order": 50,
           "markdownDescription": "%config.rtThread.pkgsDir%"
+        },
+        "kconfig.espIdf.idfPath": {
+          "scope": "resource",
+          "type": "string",
+          "default": "",
+          "order": 51,
+          "markdownDescription": "%config.espIdf.idfPath%"
+        },
+        "kconfig.zephyr.zephyrBase": {
+          "scope": "resource",
+          "type": "string",
+          "default": "",
+          "order": 52,
+          "markdownDescription": "%config.zephyr.zephyrBase%"
+        },
+        "kconfig.prewarm.enabled": {
+          "scope": "application",
+          "type": "boolean",
+          "default": false,
+          "order": 53,
+          "description": "%config.prewarm.enabled%"
         },
         "kconfig.debug.startup": {
           "scope": "window",
           "type": "boolean",
           "default": false,
           "order": 200,
-          "description": "Always emit startup timing metrics in webview console."
+          "description": "%config.debug.startup%"
         },
         "kconfig.debug.startupSlowThresholdMs": {
           "scope": "window",
@@ -155,7 +223,14 @@
           "default": 1500,
           "minimum": 1,
           "order": 201,
-          "description": "Slow startup threshold in milliseconds for automatic startup metric emission."
+          "description": "%config.debug.startupSlowThresholdMs%"
+        },
+        "kconfig.logging.enabled": {
+          "scope": "window",
+          "type": "boolean",
+          "default": false,
+          "order": 210,
+          "description": "%config.logging.enabled%"
         }
       }
     }
@@ -166,33 +241,27 @@
     "watch": "webpack --mode development --watch",
     "package": "webpack --mode production",
     "analyze": "ANALYZE=true webpack --mode production",
-    "compile-tests": "tsc -p . --outDir out",
-    "watch-tests": "tsc -p . -w --outDir out",
-    "pretest": "npm run compile-tests && npm run compile && npm run lint",
-    "lint": "eslint src --ext ts",
-    "test": "node ./out/test/runTest.js",
-    "package-extension": "vsce package --no-rewrite-relative-links",
+    "package-extension": "node scripts/package-extension.mjs",
     "publish-extension": "vsce publish --no-rewrite-relative-links"
   },
   "devDependencies": {
-    "@types/mocha": "^10.0.10",
-    "@types/node": "16.x",
+    "@types/node": "^22.20.1",
     "@types/vscode": "^1.60.0",
-    "@typescript-eslint/eslint-plugin": "^5.62.0",
-    "@typescript-eslint/parser": "^5.62.0",
+    "@typescript-eslint/eslint-plugin": "^8.70.0",
+    "@typescript-eslint/parser": "^8.70.0",
     "@vscode/vsce": "^2.19.0",
     "@vue/compiler-sfc": "^3.3.4",
     "assert": "^2.0.0",
     "css-loader": "^6.8.1",
     "eslint": "^8.20.0",
+    "eslint-plugin-vue": "^9.33.0",
     "os-browserify": "^0.3.0",
     "path-browserify": "^1.0.1",
     "sass": "^1.64.1",
     "sass-loader": "^13.3.2",
     "stream-browserify": "^3.0.0",
     "ts-loader": "^9.3.1",
-    "ts-node": "^10.9.2",
-    "typescript": "^4.7.4",
+    "typescript": "5.4",
     "vue-loader": "^17.2.2",
     "vue-style-loader": "^4.1.3",
     "webpack": "^5.74.0",
@@ -206,12 +275,14 @@
     "file-loader": "^6.2.0",
     "glob": "^11.0.3",
     "pinia": "^2.1.6",
-    "vscode-languageclient": "^8.0.2",
-    "vscode-languageserver": "^8.0.2",
-    "vscode-languageserver-textdocument": "^1.0.5",
     "vue": "^3.3.4"
   },
   "vsce": {
     "rewriteRelativeLinks": false
+  },
+  "overrides": {
+    "path-scurry": {
+      "lru-cache": "11.2.2"
+    }
   }
 }

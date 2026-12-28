@@ -1,4 +1,4 @@
-# Module B configuration
+
 menu "Module B"
 
 config MODULE_B_ENABLE

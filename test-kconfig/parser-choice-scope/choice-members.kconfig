@@ -1,0 +1,8 @@
+# Sourced from inside `choice SOURCE_IN_CHOICE`.
+# Both symbols must become members of that choice.
+
+config SRC_OPT_A
+	bool "sourced option A"
+
+config SRC_OPT_B
+	bool "sourced option B"

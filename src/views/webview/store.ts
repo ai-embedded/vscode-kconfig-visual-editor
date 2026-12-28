@@ -13,65 +13,109 @@
  */
 
 import { defineStore } from "pinia";
-import { ref, Ref, computed } from "vue";
+import { ref, Ref, computed, shallowRef, triggerRef } from "vue";
 import { Menu } from "../../menuconfig/Menu";
+import type { RangeBound } from "../../menuconfig/rangeBounds";
+import { isMainMenuNode, isMenuOrMenuconfigNode } from "./themes/shared/collapseState";
+import { isSearchActive } from "./themes/shared/searchKeyword";
+import { t } from "./i18n";
+import {
+  buildUpdateValuePayload,
+  collectCollapseStates,
+  applyCollapseStates,
+  appendToIndexMap,
+  rebuildIndexMap,
+  setCollapseInTree,
+  createInitialChunkReceipt,
+  findMissingInitialChunks,
+  recordInitialChunkReceipt,
+} from "./storeLogic";
+import type { InitialChunkReceipt } from "./storeLogic";
 
 type ColorThemeKindKey = "light" | "dark";
 
 declare var acquireVsCodeApi: any;
 let vscode: any;
 try {
-  //console.log("[STORE] Acquiring VSCode API...");
+
   vscode = acquireVsCodeApi();
-  //console.log("[STORE] VSCode API acquired successfully!");
+
 } catch (error) {
-  // tslint:disable-next-line: no-console
+
   console.error("[STORE] Failed to acquire VSCode API:", error);
 }
 
-function postMessageSafely(message: any): void {
+export function persistWebviewState(state: unknown): boolean {
+  if (!state || !vscode || typeof vscode.setState !== "function") {
+    return false;
+  }
+  try {
+    vscode.setState(state);
+    return true;
+  } catch (error) {
+    console.error("[STORE] setState failed", error);
+    return false;
+  }
+}
+
+export function postMessageSafely(message: any): void {
   if (!vscode || typeof vscode.postMessage !== "function") {
     console.error("[STORE] postMessage skipped: VSCode API unavailable", message?.command || message);
     return;
   }
-  vscode.postMessage(message);
-}
 
-export interface State {
-  items: Menu[];
-  selectedMenu: string;
-  searchString: string;
-  textDictionary: {
-    save: string;
-    discard: string;
-    reset: string;
-  };
-  showDiscardConfirm: boolean;
-  showResetConfirm: boolean;
-  colorThemeKind: ColorThemeKindKey;
+  try {
+    vscode.postMessage(message);
+  } catch (error) {
+    console.error("[STORE] postMessage failed", message?.command || message, error);
+  }
 }
 
 export const useMenuconfigStore = defineStore("menuconfig", () => {
-  const items: Ref<Menu[]> = ref([]);
-  const menuIndex = ref(new Map<string, Menu>());
+  const items = shallowRef<Menu[]>([]);
+  const treeVersion = ref(0);
+  const menuIndex = shallowRef(new Map<string, Menu>());
+  const parentIndex = new Map<string, Menu>();
   const _selectedMenu = ref("");
+
+  function bumpTreeVersion(): void {
+    treeVersion.value += 1;
+    triggerRef(items);
+  }
   const searchString = ref("");
   const showDiscardConfirm = ref(false);
   const showResetConfirm = ref(false);
   const closeAllHelpTimestamp = ref(0); // 用于触发关闭所有帮助信息
-  const initialLoadInProgress = ref(false);
-  const initialLoadChunkTotal = ref(0);
-  const initialLoadChunkReceived = ref(0);
+
+  const helpOpenById = ref<Record<string, boolean>>({});
+
+  const initialLoadFailed = ref(false);
+  const initialLoadFailure = ref<{ reason: string; detail: string }>({ reason: "", detail: "" });
+  const initialLoadPhase = ref<"idle" | "loading" | "done">("idle");
+
+  const initialLoadInProgress = computed(() => initialLoadPhase.value === "loading");
+
+  const initialLoadDone = computed(
+    () => initialLoadPhase.value === "done" || initialLoadFailed.value,
+  );
+
+  const initialChunksIncomplete = ref(false);
+
+  let initialChunkReceipt: InitialChunkReceipt = createInitialChunkReceipt();
+
+  let pendingCollapseStates: Map<string, boolean> | null = null;
+  const pendingInitialVisibilityDeltas = new Map<string, Parameters<typeof applyVisibilityDelta>[0]>();
   const menuDetailLoadedIds = ref(new Set<string>());
   const menuDetailPendingIds = ref(new Set<string>());
+
   const textDictionary: Ref<{
     save: string;
     discard: string;
     reset: string;
   }> = ref({
-    save: "Save",
-    discard: "Discard",
-    reset: "Reset",
+    save: t("toolbar.save"),
+    discard: t("toolbar.discard"),
+    reset: t("toolbar.reset"),
   });
 
   const initialColorThemeKind: ColorThemeKindKey =
@@ -92,27 +136,27 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
   function sendNewValue(newValue: any) {
     const message = {
       command: "updateValue",
-      updated_value: JSON.stringify(newValue),
+      updated_value: JSON.stringify(buildUpdateValuePayload(newValue)),
       timestamp: Date.now()
     };
-    
+
     postMessageSafely(message);
   }
 
   function saveGuiConfig() {
-    // Save current items
+
     postMessageSafely({
       command: "saveChanges",
     });
   }
 
   function resetGuiConfig() {
-    // Show confirmation dialog before discarding
+
     showDiscardConfirm.value = true;
   }
 
   function confirmDiscard() {
-    // Hide dialog and perform discard
+
     showDiscardConfirm.value = false;
     postMessageSafely({
       command: "discardChanges",
@@ -120,12 +164,12 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
   }
 
   function cancelDiscard() {
-    // Just hide the dialog
+
     showDiscardConfirm.value = false;
   }
 
   function requestInitValues() {
-    //console.log("[STORE] Sending requestInitValues message to backend");
+
     postMessageSafely({
       command: "requestInitValues",
     });
@@ -147,40 +191,29 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
     });
   }
 
-  function beginInitialLoad(newMenus: Menu[], meta?: { totalChunks?: number }) {
-    const totalChunks = meta?.totalChunks;
-    initialLoadInProgress.value = true;
-    initialLoadChunkTotal.value = typeof totalChunks === "number" && totalChunks > 0 ? totalChunks : 0;
-    initialLoadChunkReceived.value = 0;
-    replaceItems(newMenus, { preserveCollapse: false });
+  function toggleMenuHelp(id: string) {
+    if (!id) {
+      return;
+    }
+    const next = { ...helpOpenById.value };
+    next[id] = !next[id];
+    helpOpenById.value = next;
+    if (next[id]) {
+      requestMenuDetail(id);
+    }
   }
 
-  function appendInitialChunk(parentId: string, chunkMenus: Menu[], chunkIndex?: number, totalChunks?: number) {
-    if (!parentId || !Array.isArray(chunkMenus) || chunkMenus.length === 0) {
-      return;
-    }
+  function beginInitialLoad(newMenus: Menu[], _meta?: { totalChunks?: number }) {
+    initialLoadPhase.value = "loading";
+    pendingInitialVisibilityDeltas.clear();
 
-    const parent = getMenuById(parentId);
-    if (!parent) {
-      return;
-    }
+    initialChunksIncomplete.value = false;
+    initialChunkReceipt = createInitialChunkReceipt();
 
-    if (!Array.isArray(parent.children)) {
-      parent.children = [];
-    }
-    parent.children.push(...chunkMenus);
-    const nextIndex = new Map(menuIndex.value);
-    appendToIndexMap(nextIndex, chunkMenus);
-    menuIndex.value = nextIndex;
+    pendingCollapseStates = new Map<string, boolean>();
+    collectCollapseStates(items.value, pendingCollapseStates);
 
-    if (typeof totalChunks === "number" && totalChunks > 0) {
-      initialLoadChunkTotal.value = totalChunks;
-    }
-    if (typeof chunkIndex === "number" && chunkIndex > 0) {
-      initialLoadChunkReceived.value = Math.max(initialLoadChunkReceived.value, chunkIndex);
-    } else {
-      initialLoadChunkReceived.value += 1;
-    }
+    replaceItems(newMenus, { preserveCollapse: true, collapseStates: pendingCollapseStates });
   }
 
   function appendInitialChunks(chunks: Array<{
@@ -190,65 +223,96 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
     totalChunks?: number;
   }>) {
     if (!Array.isArray(chunks) || chunks.length === 0) {
-      return;
+      return false;
     }
 
-    let maxChunkReceived = initialLoadChunkReceived.value;
-    let maxTotalChunks = initialLoadChunkTotal.value;
-    let hasAnonymousChunk = false;
-    const nextIndex = new Map(menuIndex.value);
-    let indexChanged = false;
+    let attached = true;
+    let mutated = false;
+
+    const targetIndex = menuIndex.value;
 
     for (const chunk of chunks) {
-      if (!chunk || !chunk.parentId || !Array.isArray(chunk.menus) || chunk.menus.length === 0) {
+      if (!chunk || !chunk.parentId || !Array.isArray(chunk.menus)) {
+        attached = false;
+        initialChunkReceipt.skippedInvalid += 1;
         continue;
       }
 
-      const parent = nextIndex.get(chunk.parentId);
+      recordInitialChunkReceipt(initialChunkReceipt, chunk.chunkIndex, chunk.totalChunks);
+
+      if (chunk.menus.length === 0) {
+        attached = false;
+        continue;
+      }
+
+      const parent = targetIndex.get(chunk.parentId);
       if (!parent) {
+
+        attached = false;
+        initialChunkReceipt.droppedUnknownParent += 1;
+        console.warn(
+          `[STORE] initial chunk dropped (unknown parent): parentId="${chunk.parentId}" menus=${chunk.menus.length} droppedTotal=${initialChunkReceipt.droppedUnknownParent}`
+        );
         continue;
       }
 
+      if (pendingCollapseStates) {
+        applyCollapseStates(chunk.menus, pendingCollapseStates);
+      }
       if (!Array.isArray(parent.children)) {
         parent.children = [];
       }
+      const startIndex = parent.children.length;
       parent.children.push(...chunk.menus);
-      appendToIndexMap(nextIndex, chunk.menus);
-      indexChanged = true;
-
-      if (typeof chunk.totalChunks === "number" && chunk.totalChunks > 0) {
-        maxTotalChunks = Math.max(maxTotalChunks, chunk.totalChunks);
-      }
-      if (typeof chunk.chunkIndex === "number" && chunk.chunkIndex > 0) {
-        maxChunkReceived = Math.max(maxChunkReceived, chunk.chunkIndex);
-      } else {
-        hasAnonymousChunk = true;
-      }
+      mutated = true;
+      appendToIndexMap(
+        targetIndex,
+        parent.children,
+        pendingInitialVisibilityDeltas.size > 0 ? replayInitialVisibilityDeltas : undefined,
+        startIndex,
+        parentIndex,
+        parent
+      );
     }
+    if (mutated) {
+      bumpTreeVersion();
+    }
+    return attached;
+  }
 
-    initialLoadChunkTotal.value = maxTotalChunks;
-    initialLoadChunkReceived.value = hasAnonymousChunk
-      ? Math.max(maxChunkReceived, initialLoadChunkReceived.value + 1)
-      : maxChunkReceived;
-    if (indexChanged) {
-      menuIndex.value = nextIndex;
+  function replayInitialVisibilityDeltas(menu: Menu): void {
+    const changes = pendingInitialVisibilityDeltas.get(menu.id);
+    if (changes) {
+      pendingInitialVisibilityDeltas.delete(menu.id);
+      applyVisibilityDelta(changes);
     }
   }
 
   function finishInitialLoad() {
-    if (initialLoadChunkTotal.value > 0 && initialLoadChunkReceived.value < initialLoadChunkTotal.value) {
-      initialLoadChunkReceived.value = initialLoadChunkTotal.value;
+    initialLoadPhase.value = "done";
+    pendingInitialVisibilityDeltas.clear();
+
+    pendingCollapseStates = null;
+
+    const missing = findMissingInitialChunks(initialChunkReceipt);
+    if (missing.length > 0 || initialChunkReceipt.droppedUnknownParent > 0) {
+      initialChunksIncomplete.value = true;
+      console.error(
+        `[STORE] initial chunks incomplete: missing=[${missing.join(",")}]` +
+          ` totalChunks=${initialChunkReceipt.totalChunks ?? "?"}` +
+          ` droppedUnknownParent=${initialChunkReceipt.droppedUnknownParent}` +
+          ` skippedInvalid=${initialChunkReceipt.skippedInvalid}`
+      );
     }
-    initialLoadInProgress.value = false;
   }
 
   function setDefaultConfig() {
-    // Show confirmation dialog before reset
+
     showResetConfirm.value = true;
   }
 
   function confirmReset() {
-    // Hide dialog and perform reset
+
     showResetConfirm.value = false;
     postMessageSafely({
       command: "setDefault",
@@ -256,149 +320,152 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
   }
 
   function cancelReset() {
-    // Just hide the dialog
+
     showResetConfirm.value = false;
   }
 
-  function toggleMenuCollapse(menu: Menu) {
-    menu.isCollapsed = !menu.isCollapsed;
-  }
-
   function setMenuCollapseById(id: string, collapsed: boolean) {
-    const updateCollapse = (menus: Menu[]): boolean => {
-      for (const item of menus) {
-        const matchesId = item.id === id;
-        const matchesName = !item.id && item.name === id;
-        if (matchesId || matchesName) {
-          item.isCollapsed = collapsed;
-          return true;
-        }
-        if (item.children && item.children.length > 0) {
-          if (updateCollapse(item.children)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
-
-    updateCollapse(items.value);
+    const indexed = menuIndex.value.get(id);
+    if (indexed) {
+      indexed.isCollapsed = collapsed;
+      bumpTreeVersion();
+      return;
+    }
+    if (setCollapseInTree(items.value, id, collapsed)) {
+      bumpTreeVersion();
+    }
   }
 
-  function setAllMenusCollapsed(collapsed: boolean, menus?: Menu[]) {
-    const menusToProcess = menus || items.value;
-    menusToProcess.forEach(item => {
-      // 判断是否为 mainmenu，与 configElement.vue 中的 isMainMenu 逻辑保持一致
-      const isMainMenu = item.isMainMenu === true ||
-                        (typeof item.id === 'string' && item.id.startsWith("mainmenu-")) ||
-                        item.name === "__MAINMENU__";
+  function setMenuValueById(id: string, value: unknown): boolean {
+    if (!id) {
+      return false;
+    }
+    const target = menuIndex.value.get(id);
+    if (!target) {
+      return false;
+    }
+    target.value = value;
+    bumpTreeVersion();
+    return true;
+  }
 
-      // 只对非 mainmenu 的 menu 类型项进行折叠操作
-      if (item.type === 'menu' && !isMainMenu) {
-        item.isCollapsed = collapsed;
+  function setAllMenusCollapsed(collapsed: boolean, menus?: Menu[]): boolean {
+    const isRootCall = menus === undefined;
+    const menusToProcess = menus || items.value;
+    let changed = false;
+    menusToProcess.forEach(item => {
+
+      const isMainMenu = isMainMenuNode(item);
+
+      if (isMenuOrMenuconfigNode(item) && !isMainMenu) {
+        if (item.isCollapsed !== collapsed) {
+          item.isCollapsed = collapsed;
+          changed = true;
+        }
       }
       if (item.children && item.children.length > 0) {
-        setAllMenusCollapsed(collapsed, item.children);
+        if (setAllMenusCollapsed(collapsed, item.children)) {
+          changed = true;
+        }
       }
     });
+    if (isRootCall && changed) {
+      bumpTreeVersion();
+    }
+    return changed;
+  }
+
+  function isCollapseAllBlocked(): boolean {
+    return isSearchActive(searchString.value);
   }
 
   function collapseAllMenus() {
+    if (isCollapseAllBlocked()) {
+      return;
+    }
     setAllMenusCollapsed(true);
   }
 
   function expandAllMenus() {
+    if (isCollapseAllBlocked()) {
+      return;
+    }
     setAllMenusCollapsed(false);
   }
 
-  function collectCollapseStates(menus: Menu[] | undefined, map: Map<string, boolean>) {
-    if (!menus) {
-      return;
-    }
-    menus.forEach(menu => {
-      if (!menu) {
-        return;
-      }
-      const key = menu.id || menu.name;
-      if (key && typeof menu.isCollapsed === "boolean") {
-        map.set(key, menu.isCollapsed);
-      }
-      if (menu.children && menu.children.length > 0) {
-        collectCollapseStates(menu.children, map);
-      }
-    });
-  }
+  function replaceItems(
+    newMenus: Menu[],
+    options?: {
+      preserveCollapse?: boolean;
 
-  function applyCollapseStates(menus: Menu[] | undefined, map: Map<string, boolean>) {
-    if (!menus || map.size === 0) {
-      return;
+      collapseStates?: Map<string, boolean>;
     }
-    menus.forEach(menu => {
-      if (!menu) {
-        return;
-      }
-      const key = menu.id || menu.name;
-      if (key && map.has(key)) {
-        menu.isCollapsed = map.get(key)!;
-      }
-      if (menu.children && menu.children.length > 0) {
-        applyCollapseStates(menu.children, map);
-      }
-    });
-  }
-
-  function replaceItems(newMenus: Menu[], options?: { preserveCollapse?: boolean }) {
+  ) {
     if (!Array.isArray(newMenus)) {
       items.value = [];
       menuIndex.value = new Map();
+      parentIndex.clear();
       menuDetailLoadedIds.value = new Set();
       menuDetailPendingIds.value = new Set();
-      initialLoadInProgress.value = false;
-      initialLoadChunkTotal.value = 0;
-      initialLoadChunkReceived.value = 0;
+      initialLoadPhase.value = "done";
+      bumpTreeVersion();
       return;
     }
 
     const preserveCollapse = options?.preserveCollapse ?? true;
 
-    if (preserveCollapse && items.value && items.value.length > 0) {
-      const collapseMap = new Map<string, boolean>();
-      collectCollapseStates(items.value, collapseMap);
-      applyCollapseStates(newMenus, collapseMap);
+    if (preserveCollapse) {
+      let collapseMap = options?.collapseStates;
+      if (!collapseMap && items.value && items.value.length > 0) {
+        collapseMap = new Map<string, boolean>();
+        collectCollapseStates(items.value, collapseMap);
+      }
+
+      if (collapseMap) {
+        applyCollapseStates(newMenus, collapseMap);
+      }
     }
 
     items.value = newMenus;
     rebuildIndex(items.value);
     menuDetailLoadedIds.value = new Set();
     menuDetailPendingIds.value = new Set();
+    bumpTreeVersion();
   }
 
   function rebuildIndex(menus: Menu[]): void {
-    const newIndex = new Map<string, Menu>();
-    appendToIndexMap(newIndex, menus);
-    menuIndex.value = newIndex;
-  }
-
-  function appendToIndexMap(nextIndex: Map<string, Menu>, menus: Menu[]): void {
-    const stack: Menu[] = [...menus];
-    while (stack.length > 0) {
-      const menu = stack.pop();
-      if (!menu) {
-        continue;
-      }
-      if (menu.id) {
-        nextIndex.set(menu.id, menu);
-      }
-      if (menu.children && menu.children.length > 0) {
-        for (let i = 0; i < menu.children.length; i++) {
-          stack.push(menu.children[i]);
-        }
-      }
-    }
+    menuIndex.value = rebuildIndexMap(menus, parentIndex);
   }
 
   function getMenuById(id: string): Menu | undefined {
     return menuIndex.value.get(id);
+  }
+
+  function getParentMenu(id: string): Menu | undefined {
+    if (!id) {
+      return undefined;
+    }
+    return parentIndex.get(id);
+  }
+
+  function getMenuPathIds(targetId: string): string[] | null {
+    if (!targetId || !menuIndex.value.has(targetId)) {
+      return null;
+    }
+    const path: string[] = [];
+    const visited = new Set<string>();
+    let currentId: string | undefined = targetId;
+    while (currentId) {
+      if (visited.has(currentId)) {
+        break;
+      }
+      visited.add(currentId);
+      path.push(currentId);
+      const parent = parentIndex.get(currentId);
+      currentId = parent?.id;
+    }
+    path.reverse();
+    return path;
   }
 
   function applyVisibilityDelta(changes: Array<{
@@ -406,25 +473,39 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
     isVisible?: boolean;
     isContainerVisible?: boolean;
     isReadonly?: boolean;
-    readonlyReason?: string;
-    selectedBy?: string[];
-    autoSelectedValue?: boolean;
-    autoImpliedValue?: 'y' | 'm' | boolean;
+
+    readonlyReason?: string | null;
+    selectedBy?: string[] | null;
+    autoSelectedValue?: boolean | 'y' | 'm' | null;
+    autoImpliedValue?: 'y' | 'm' | boolean | null;
+    allowedTristateValues?: Array<'n' | 'm' | 'y'> | null;
+
+    range?: RangeBound[] | null;
     value?: any;
-  }>) {
+  }>): void {
     if (!changes || changes.length === 0) {
       return;
     }
 
+    let mutated = false;
     changes.forEach(change => {
       if (!change || !change.id) {
         return;
       }
       const target = getMenuById(change.id);
       if (!target) {
+        if (initialLoadInProgress.value) {
+          const pending = pendingInitialVisibilityDeltas.get(change.id);
+          if (pending) {
+            pending.push(change);
+          } else {
+            pendingInitialVisibilityDeltas.set(change.id, [change]);
+          }
+        }
         return;
       }
 
+      mutated = true;
       if (typeof change.isVisible === 'boolean') {
         target.isVisible = change.isVisible;
       }
@@ -435,21 +516,40 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
         target.isReadonly = change.isReadonly;
       }
       if (change.readonlyReason !== undefined) {
-        target.readonlyReason = change.readonlyReason;
+        target.readonlyReason = change.readonlyReason ?? undefined;
       }
       if (change.selectedBy !== undefined) {
         target.selectedBy = Array.isArray(change.selectedBy) ? [...change.selectedBy] : [];
       }
       if (change.autoSelectedValue !== undefined) {
-        target.autoSelectedValue = change.autoSelectedValue;
+        target.autoSelectedValue = change.autoSelectedValue ?? undefined;
       }
       if (change.autoImpliedValue !== undefined) {
-        target.autoImpliedValue = change.autoImpliedValue;
+        target.autoImpliedValue = change.autoImpliedValue ?? undefined;
+      }
+
+      if (change.allowedTristateValues !== undefined) {
+        if (Array.isArray(change.allowedTristateValues)) {
+          target.allowedTristateValues = [...change.allowedTristateValues];
+        } else {
+          delete target.allowedTristateValues;
+        }
+      }
+
+      if (change.range !== undefined) {
+        if (Array.isArray(change.range) && change.range.length > 0) {
+          target.range = [...change.range];
+        } else {
+          (target as { range?: RangeBound[] }).range = undefined;
+        }
       }
       if (change.value !== undefined) {
         target.value = change.value;
       }
     });
+    if (mutated) {
+      bumpTreeVersion();
+    }
   }
 
   function applyMenuDetail(id: string, detail: Partial<Menu> | null | undefined) {
@@ -476,11 +576,14 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
     const nextLoaded = new Set(menuDetailLoadedIds.value);
     nextLoaded.add(id);
     menuDetailLoadedIds.value = nextLoaded;
+    bumpTreeVersion();
   }
 
   function closeAllHelp() {
-    // 更新时间戳以触发所有组件关闭帮助信息
+
     closeAllHelpTimestamp.value = Date.now();
+
+    helpOpenById.value = {};
   }
 
   function setColorThemeKind(kind: string) {
@@ -489,6 +592,7 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
 
   return {
     items,
+    treeVersion,
     searchString,
     selectedMenu,
     textDictionary,
@@ -497,8 +601,10 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
     closeAllHelpTimestamp,
     colorThemeKind,
     initialLoadInProgress,
-    initialLoadChunkTotal,
-    initialLoadChunkReceived,
+    initialLoadDone,
+    initialLoadFailed,
+    initialLoadFailure,
+    initialChunksIncomplete,
     sendNewValue,
     setDefaultConfig,
     saveGuiConfig,
@@ -509,18 +615,21 @@ export const useMenuconfigStore = defineStore("menuconfig", () => {
     cancelReset,
     requestInitValues,
     beginInitialLoad,
-    appendInitialChunk,
     appendInitialChunks,
     finishInitialLoad,
     requestMenuDetail,
-    toggleMenuCollapse,
+    toggleMenuHelp,
+    helpOpenById,
     collapseAllMenus,
     expandAllMenus,
     closeAllHelp,
     replaceItems,
     setMenuCollapseById,
+    setMenuValueById,
     setColorThemeKind,
     applyVisibilityDelta,
     applyMenuDetail,
+    getParentMenu,
+    getMenuPathIds,
   };
 });

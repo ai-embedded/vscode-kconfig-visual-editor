@@ -2,9 +2,9 @@
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
  You may obtain a copy of the License at
- 
+
     http://www.apache.org/licenses/LICENSE-2.0
- 
+
  Unless required by applicable law or agreed to in writing, software
  distributed under the License is distributed on an "AS IS" BASIS,
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -16,8 +16,15 @@
 import { ref, watch, computed } from 'vue';
 import { Menu } from "../../../../../menuconfig/Menu";
 import { IconQuestion, IconLock } from "@iconify-prerendered/vue-codicon";
+import ConfigHelpSection from "./ConfigHelpSection.vue";
 import { useMenuconfigStore } from "../../../store";
 import { storeToRefs } from "pinia";
+import {
+  normalizeHexInput,
+  clampHexValue,
+  isSameHexValue,
+  HEX_INPUT_PATTERN,
+} from "../../shared/hexFormat";
 
 interface Props {
   config: Menu;
@@ -31,10 +38,25 @@ const emit = defineEmits<{
 const store = useMenuconfigStore();
 const { closeAllHelpTimestamp } = storeToRefs(store);
 
-const localValue = ref(props.config.value || '0x0');
+const localValue = ref(props.config.value ?? '0x0');
 const isHelpVisible = ref(false);
 
-// 计算只读状态
+const inputRef = ref<HTMLInputElement | null>(null);
+const isComposing = ref(false);
+
+function shouldSkipExternalValueSync(): boolean {
+  if (isComposing.value) {
+    return true;
+  }
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  return !!active && active === inputRef.value;
+}
+
+function onCompositionEnd() {
+  isComposing.value = false;
+  handleChange();
+}
+
 const isReadonly = computed(() => {
   return props.config.isReadonly || false;
 });
@@ -43,28 +65,55 @@ const readonlyReason = computed(() => {
   return props.config.readonlyReason;
 });
 
+let lastCommittedValue: string = props.config.value ?? '0x0';
+
+let pendingExternalSync = false;
+
+function syncFromProps() {
+  localValue.value = props.config.value ?? '0x0';
+  lastCommittedValue = props.config.value ?? '0x0';
+  pendingExternalSync = false;
+}
+
 function handleChange() {
-  // 如果是只读状态，不处理变更
   if (isReadonly.value) {
     return;
   }
-  
-  let value = localValue.value;
-  
-  // Ensure the value starts with 0x
-  if (!value.startsWith('0x') && !value.startsWith('0X')) {
-    value = '0x' + value;
+
+  const result = normalizeHexInput(localValue.value, props.config.value);
+  localValue.value = result.value;
+  if (!result.valid) {
+
+    syncFromProps();
+    return;
   }
-  
-  // Validate hex format
-  const hexPattern = /^0x[0-9a-fA-F]+$/;
-  if (hexPattern.test(value)) {
-    localValue.value = value;
-    emit('change', value);
-  } else {
-    // Reset to previous valid value
-    localValue.value = props.config.value || '0x0';
+
+  const clamped = clampHexValue(result.value, props.config.range);
+  if (clamped.clamped) {
+    localValue.value = clamped.value;
+
+    if (isSameHexValue(lastCommittedValue, clamped.value)) {
+      if (pendingExternalSync) {
+        syncFromProps();
+      }
+      return;
+    }
+    pendingExternalSync = false;
+    lastCommittedValue = clamped.value;
+    emit('change', clamped.value);
+    return;
   }
+
+  if (isSameHexValue(lastCommittedValue, result.value)) {
+    if (pendingExternalSync) {
+      syncFromProps();
+    }
+    return;
+  }
+
+  pendingExternalSync = false;
+  lastCommittedValue = result.value;
+  emit('change', result.value);
 }
 
 function toggleHelp() {
@@ -75,10 +124,18 @@ function toggleHelp() {
 }
 
 watch(() => props.config.value, (newValue) => {
-  localValue.value = newValue || '0x0';
+
+  if (shouldSkipExternalValueSync()) {
+
+    pendingExternalSync = true;
+    return;
+  }
+  localValue.value = newValue ?? '0x0';
+
+  lastCommittedValue = newValue ?? '0x0';
+  pendingExternalSync = false;
 });
 
-// 监听全局关闭所有帮助信息
 watch(closeAllHelpTimestamp, () => {
   if (isHelpVisible.value) {
     isHelpVisible.value = false;
@@ -90,7 +147,7 @@ watch(closeAllHelpTimestamp, () => {
   <div class="hex-input-container" :class="{ readonly: isReadonly }">
     <div class="input-group">
       <div class="label-row">
-        <!-- 占位符，确保与 checkbox 宽度对齐 -->
+
         <div class="icon-placeholder"></div>
         <label :for="props.config.id" class="input-label">
           {{ props.config.title }}
@@ -106,83 +163,34 @@ watch(closeAllHelpTimestamp, () => {
         <input
           type="text"
           :id="props.config.id"
+          ref="inputRef"
           v-model="localValue"
           @change="handleChange"
           @blur="handleChange"
+          @compositionstart="isComposing = true"
+          @compositionend="onCompositionEnd"
           class="hex-input"
           :class="{ readonly: isReadonly }"
           :disabled="isReadonly"
           :placeholder="props.config.name"
-          pattern="^0x[0-9a-fA-F]+$"
+          :pattern="HEX_INPUT_PATTERN.source"
           :title="isReadonly ? readonlyReason : undefined"
         />
       </div>
     </div>
-    
-    <!-- 只读状态提示 -->
+
     <div v-if="isReadonly && readonlyReason" class="readonly-notice">
       <IconLock class="readonly-notice-icon" />
       <span>{{ readonlyReason }}</span>
     </div>
-    
-    <!-- Enhanced help information matching Kconfiglib format -->
-    <div v-show="isHelpVisible" class="help-section">
-      <p class="help-kconfig-title">
-        <strong>Name:</strong> {{ props.config.name }}
-      </p>
 
-      <p v-if="props.config.prompt" class="help-kconfig-title">
-        <strong>Prompt:</strong> {{ props.config.prompt }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Type:</strong> {{ props.config.type }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Value:</strong> {{ props.config.value ?? 'n' }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Format:</strong> 0x followed by hexadecimal digits (0-9, A-F)
-      </p>
-
-      <div v-if="props.config.help" class="help-kconfig-title">
-        <strong>Help:</strong>
-        <div class="content help-content" v-html="props.config.help" />
-      </div>
-
-      <p v-if="props.config.directDepExpr" class="help-kconfig-title">
-        <strong>Direct dependencies:</strong><br>
-        {{ props.config.directDepExpr }}
-      </p>
-
-      <div class="help-kconfig-title">
-        <p v-if="props.config.sourceFile && props.config.linenr">
-          <strong>At:</strong> {{ props.config.sourceFile }}:{{ props.config.linenr }}
-        </p>
-        <p v-else-if="props.config.sourceFile">
-          <strong>Source:</strong> {{ props.config.sourceFile }}
-        </p>
-
-        <p v-if="props.config.menuPath">
-          <strong>Menu path:</strong> {{ props.config.menuPath }}
-        </p>
-
-        <div v-if="props.config.sourceFiles && props.config.sourceFiles.length > 0">
-          <strong>Includes:</strong>
-          <ul style="margin: 5px 0; padding-left: 20px;">
-            <li v-for="(file, index) in props.config.sourceFiles" :key="index">{{ file }}</li>
-          </ul>
-        </div>
-      </div>
-    </div>
+    <ConfigHelpSection v-show="isHelpVisible" :config="props.config" />
   </div>
 </template>
 
 <style scoped>
 .hex-input-container {
-  /* Use form-group spacing from reference project - 缩进由父组件configElement控制 */
+
   padding-left: 0px;
   margin-top: 9px;
   margin-bottom: 9px;
@@ -203,7 +211,6 @@ watch(closeAllHelpTimestamp, () => {
   width: 100%;
 }
 
-/* 占位符，用于与复选框对齐 */
 .icon-placeholder {
   width: 27px;
   flex-shrink: 0;
@@ -220,7 +227,7 @@ watch(closeAllHelpTimestamp, () => {
 
 .field-row {
   width: 100%;
-  padding-left: 80px; /* icon placeholder (27px) + 间距 12px，保持与标题的缩进层级 */
+  padding-left: 80px;
 }
 
 .hex-input {
@@ -259,7 +266,6 @@ watch(closeAllHelpTimestamp, () => {
   border-color: var(--vscode-inputValidation-errorBorder);
 }
 
-/* 浅色主题优化 */
 :global(.vscode-light) .hex-input {
   border-color: rgba(0, 0, 0, 0.25);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -275,7 +281,6 @@ watch(closeAllHelpTimestamp, () => {
   box-shadow: 0 0 0 1px var(--vscode-focusBorder, #007acc), 0 1px 3px rgba(0, 0, 0, 0.1);
 }
 
-/* 深色主题优化 */
 :global(.vscode-dark) .hex-input {
   border-color: rgba(255, 255, 255, 0.18);
 }
@@ -296,7 +301,6 @@ watch(closeAllHelpTimestamp, () => {
   margin-left: 212px;
   line-height: 1.4;
 }
-
 
 .info-icon {
   cursor: pointer;
@@ -338,14 +342,12 @@ watch(closeAllHelpTimestamp, () => {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 
-/* 浅色主题的帮助信息背景 */
 :global(.vscode-light) .help-section {
   background-color: rgba(245, 245, 245, 0.8);
   border-left-color: var(--vscode-textLink-foreground, #0066b8);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
-/* 深色主题的帮助信息背景 */
 :global(.vscode-dark) .help-section {
   background-color: rgba(45, 45, 48, 0.6);
   border-left-color: var(--vscode-textLink-foreground, #4db6ac);
@@ -357,7 +359,6 @@ watch(closeAllHelpTimestamp, () => {
   margin-top: 4px;
 }
 
-/* 只读状态样式 */
 .hex-input-container.readonly {
   opacity: 0.7;
 }

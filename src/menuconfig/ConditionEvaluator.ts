@@ -13,17 +13,15 @@
 // limitations under the License.
 
 import { Logger } from "../logger/logger";
+import { parseSymbolValueLiteral } from "./rangeBounds";
+import { KCONFIG_SYMBOL_FULL_RE } from "./symbolChars";
 
-/**
- * Configuration context that stores current values of all config items
- */
 export interface ConfigContext {
     [configName: string]: any;
 }
 
-/**
- * Abstract syntax tree node for condition expressions
- */
+export type KconfigSymbolType = 'bool' | 'tristate' | 'int' | 'hex' | 'string' | 'unknown';
+
 export interface ConditionNode {
     type: 'AND' | 'OR' | 'NOT' | 'VARIABLE' | 'COMPARISON' | 'LITERAL';
     left?: ConditionNode;
@@ -31,103 +29,400 @@ export interface ConditionNode {
     value?: string | number | boolean;
     operator?: '=' | '!=' | '>' | '<' | '>=' | '<=';
     variable?: string;
-    literalKind?: 'string' | 'number' | 'hex' | 'boolean' | 'tristate';
+
+    literalKind?: 'string' | 'number' | 'hex' | 'boolean' | 'tristate' | 'const';
     rawValue?: string;
 }
 
-/**
- * Condition expression evaluator for Kconfig
- * Supports:
- * - Boolean operations: &&, ||, !
- * - Comparisons: =, !=, >, <, >=, <=
- * - Variable references
- * - Literal values (strings, numbers, booleans)
- */
+interface RelationOperand {
+
+    kind: KconfigSymbolType;
+
+    str: string;
+
+    num?: number;
+
+    tri: number;
+}
+
+interface EvaluationCacheEntry {
+
+    versions: number[] | undefined;
+
+    singleVersion: number;
+
+    nonBooleanGeneration: number;
+
+    nonBooleanCheckedGen: number;
+
+    hasNonBooleanDep: boolean;
+    result: number;
+}
+
 export class ConditionEvaluator {
-    private static readonly MAX_RESULT_CACHE_SIZE = 20000;
+    private static readonly MAX_AST_CACHE_SIZE = 100000;
+
+    private static readonly MAX_QUOTE_MASK_CACHE_SIZE = 50000;
+    private static readonly MAX_RESULT_CACHE_SIZE = 50000;
+
+    private static readonly STR_TO_TRI: Readonly<Record<string, number>> = { n: 0, m: 1, y: 2 };
+
+    private static readonly TRI_TO_STR: readonly string[] = ['n', 'm', 'y'];
+
+    private static readonly TYPE_TO_BASE: Readonly<Record<KconfigSymbolType, number>> = {
+        bool: 0,
+        tristate: 0,
+        int: 10,
+        hex: 16,
+        string: 0,
+        unknown: 0,
+    };
+
+    private static readonly NUMERIC_START_RE = /^[+-]?[0-9]/;
+
     private context: ConfigContext;
     private astCache: Map<string, ConditionNode> = new Map();
+
+    private quoteMaskCache: Map<string, Uint8Array> = new Map();
+
+    private normalizeCache: Map<string, string> = new Map();
     private expressionVariableDeps: Map<string, string[]> = new Map();
-    private evaluationCache: Map<string, { signature: string; result: boolean }> = new Map();
-    private contextVersion: number = 0;
+    private evaluationCache: Map<string, EvaluationCacheEntry> = new Map();
+
+    private warnedExpressions: Set<string> = new Set();
     private symbolVersions: Map<string, number> = new Map();
+
+    private revision = 0;
+
+    private contextGen = 0;
+
+    public get evaluationRevision(): number {
+        return this.revision;
+    }
+
+    public get contextGeneration(): number {
+        return this.contextGen;
+    }
+
+    private bumpLog: string[] = [];
+    private bumpLogBase = 0;
+    private symbolBumpSeq: Map<string, number> = new Map();
+    private static readonly BUMP_LOG_LIMIT = 100_000;
+
+    public get bumpSeq(): number {
+        return this.bumpLogBase + this.bumpLog.length;
+    }
+
+    public anyBumpedSince(
+        seq: number,
+        deps: readonly string[],
+        getDepSet: () => ReadonlySet<string>
+    ): boolean {
+        const currentSeq = this.bumpLogBase + this.bumpLog.length;
+        if (seq === currentSeq) {
+            return false;
+        }
+        if (seq >= this.bumpLogBase && currentSeq - seq < deps.length) {
+            const depSet = getDepSet();
+            const log = this.bumpLog;
+            for (let i = seq - this.bumpLogBase; i < log.length; i++) {
+                if (depSet.has(log[i])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (let i = 0; i < deps.length; i++) {
+            if ((this.symbolBumpSeq.get(deps[i]) || 0) > seq) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public getSymbolVersion(configName: string): number {
+        return this.symbolVersions.get(configName) || 0;
+    }
+
+    private nonBooleanSymbols: ReadonlySet<string> = new Set();
+
+    private nonBooleanGeneration: number = 0;
+
+    private symbolTypes: ReadonlyMap<string, KconfigSymbolType> = new Map();
 
     constructor(context: ConfigContext = {}) {
         this.context = context;
     }
 
-    /**
-     * Update the configuration context
-     */
     public updateContext(newContext: ConfigContext): void {
-        let hasChanges = false;
+        let changed = false;
         for (const [key, value] of Object.entries(newContext)) {
             if (!this.areValuesEqual(this.context[key], value)) {
                 this.context[key] = value;
-                hasChanges = true;
                 this.bumpSymbolVersion(key);
+                changed = true;
             }
         }
-        if (hasChanges) {
-            this.contextVersion += 1;
+        if (changed) {
+            this.contextGen++;
         }
     }
 
-    /**
-     * Set a single configuration value
-     */
+    public replaceContext(newContext: ConfigContext): void {
+        let changed = false;
+        for (const key of Object.keys(this.context)) {
+            if (!Object.prototype.hasOwnProperty.call(newContext, key)) {
+                delete this.context[key];
+                this.bumpSymbolVersion(key);
+                changed = true;
+            }
+        }
+        for (const [key, value] of Object.entries(newContext)) {
+            if (!this.areValuesEqual(this.context[key], value)) {
+                this.context[key] = value;
+                this.bumpSymbolVersion(key);
+                changed = true;
+            }
+        }
+        if (changed) {
+            this.contextGen++;
+        }
+    }
+
     public setValue(configName: string, value: any): void {
         if (this.areValuesEqual(this.context[configName], value)) {
             return;
         }
         this.context[configName] = value;
-        this.contextVersion += 1;
         this.bumpSymbolVersion(configName);
     }
 
-    /**
-     * Get a configuration value
-     */
+    public setNonBooleanSymbols(names: Iterable<string> | null | undefined): void {
+        const next = names ? new Set<string>(names) : new Set<string>();
+        if (next.size === this.nonBooleanSymbols.size) {
+            let same = true;
+            for (const name of next) {
+                if (!this.nonBooleanSymbols.has(name)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                this.nonBooleanSymbols = next;
+                return;
+            }
+        }
+        this.nonBooleanSymbols = next;
+        this.revision++;
+        this.nonBooleanGeneration++;
+        this.contextGen++;
+    }
+
+    public setSymbolTypes(types: ReadonlyMap<string, KconfigSymbolType> | null | undefined): void {
+        const next = new Map<string, KconfigSymbolType>(types ?? []);
+        if (next.size === this.symbolTypes.size) {
+            let same = true;
+            for (const [name, type] of next) {
+                if (this.symbolTypes.get(name) !== type) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                this.symbolTypes = next;
+                return;
+            }
+        }
+        this.symbolTypes = next;
+
+        this.revision++;
+        this.contextGen++;
+        this.evaluationCache.clear();
+    }
+
     public getValue(configName: string): any {
         return this.context[configName];
     }
 
-    /**
-     * Parse and evaluate a condition expression
-     */
-    public evaluate(expression: string): boolean {
+    public evaluate(expression: string, fallbackOnFailure: boolean = true): boolean {
+        return this.evaluateInternal(expression, fallbackOnFailure, '') !== 0;
+    }
+
+    public evaluateTri(expression: string, context?: ConfigContext, fallbackOnFailure: boolean = true): number {
+        if (context === undefined) {
+            return this.evaluateInternal(expression, fallbackOnFailure, '');
+        }
         if (!expression || expression.trim() === '') {
-            return true; // Empty condition is always true
+            return 2; // Empty condition is always true
+        }
+        try {
+            const normalized = this.normalizeExpression(expression);
+            const ast = this.parseNormalizedExpression(normalized);
+            const saved = this.context;
+            this.context = { ...saved, ...context };
+            try {
+                return this.evaluateNode(ast);
+            } finally {
+                this.context = saved;
+            }
+        } catch (error) {
+            const key = `tri|${fallbackOnFailure}|${expression.trim()}`;
+            if (!this.warnedExpressions.has(key)) {
+                this.warnedExpressions.add(key);
+                Logger.warn(
+                    `Failed to evaluate condition: ${expression}. ` +
+                    `Treating as ${fallbackOnFailure ? 'true' : 'false'}. Error: ${error}`
+                );
+            }
+            return fallbackOnFailure ? 2 : 0;
+        }
+    }
+
+    private evaluateInternal(expression: string, fallbackOnFailure: boolean, warnKeyPrefix: string): number {
+        if (!expression) {
+            return 2; // Empty condition is always true
         }
 
         try {
-            const normalized = this.normalizeExpression(expression.trim());
-            const ast = this.parseExpression(normalized);
+            const normalized = this.normalizeExpression(expression);
+            if (normalized === '') {
+                return 2;
+            }
 
-            const deps = this.expressionVariableDeps.get(normalized) || [];
-            const signature = this.buildExpressionSignature(deps);
+            let deps = this.expressionVariableDeps.get(normalized);
             const cached = this.evaluationCache.get(normalized);
-            if (cached && cached.signature === signature) {
+
+            if (deps !== undefined && cached !== undefined) {
+                if (deps.length === 0) {
+                    return cached.result;
+                }
+                if (deps.length === 1) {
+                    const dep = deps[0];
+                    const ver = this.symbolVersions.get(dep) || 0;
+                    const nbGen = this.nonBooleanSymbols.size > 0 && this.nonBooleanSymbols.has(dep)
+                        ? this.nonBooleanGeneration
+                        : -1;
+                    if (cached.singleVersion === ver && cached.nonBooleanGeneration === nbGen) {
+                        return cached.result;
+                    }
+                    const result = this.evaluateNode(this.parseNormalizedExpression(normalized));
+                    cached.versions = undefined;
+                    cached.singleVersion = ver;
+                    cached.nonBooleanGeneration = nbGen;
+                    cached.result = result;
+                    return result;
+                }
+
+                const nbGen = this.resolveNonBooleanGeneration(deps, cached);
+                if (cached.nonBooleanGeneration === nbGen && this.areVersionsMatched(deps, cached.versions)) {
+                    return cached.result;
+                }
+                const result = this.evaluateNode(this.parseNormalizedExpression(normalized));
+                const versions = cached.versions && cached.versions.length === deps.length
+                    ? cached.versions
+                    : new Array<number>(deps.length);
+                this.fillVersions(deps, versions);
+                cached.versions = versions;
+                cached.nonBooleanGeneration = nbGen;
+                cached.result = result;
+                return result;
+            }
+
+            const ast = this.parseNormalizedExpression(normalized);
+            if (deps === undefined) {
+                deps = this.expressionVariableDeps.get(normalized);
+                if (deps === undefined) {
+                    deps = this.collectVariableDeps(ast);
+                    ConditionEvaluator.evictOldestBatch(
+                        this.expressionVariableDeps,
+                        ConditionEvaluator.MAX_AST_CACHE_SIZE
+                    );
+                    this.expressionVariableDeps.set(normalized, deps);
+                }
+            }
+
+            if (deps.length === 0) {
+                if (cached) {
+                    return cached.result;
+                }
+                const result = this.evaluateNode(ast);
+                this.setEvaluationCache(normalized, undefined, 0, -1, result);
+                return result;
+            }
+
+            if (deps.length === 1) {
+                const dep = deps[0];
+                const ver = this.symbolVersions.get(dep) || 0;
+                const nbGen = this.nonBooleanSymbols.size > 0 && this.nonBooleanSymbols.has(dep)
+                    ? this.nonBooleanGeneration
+                    : -1;
+                if (cached && cached.singleVersion === ver && cached.nonBooleanGeneration === nbGen) {
+                    return cached.result;
+                }
+                const result = this.evaluateNode(ast);
+                if (cached) {
+                    cached.versions = undefined;
+                    cached.singleVersion = ver;
+                    cached.nonBooleanGeneration = nbGen;
+                    cached.result = result;
+                } else {
+                    this.setEvaluationCache(normalized, undefined, ver, nbGen, result);
+                }
+                return result;
+            }
+
+            const nbGen = this.resolveNonBooleanGeneration(deps, cached);
+            if (cached && cached.nonBooleanGeneration === nbGen && this.areVersionsMatched(deps, cached.versions)) {
                 return cached.result;
             }
 
             const result = this.evaluateNode(ast);
-            if (this.evaluationCache.size >= ConditionEvaluator.MAX_RESULT_CACHE_SIZE) {
-                this.evaluationCache.clear();
+            if (cached) {
+                const versions = cached.versions && cached.versions.length === deps.length
+                    ? cached.versions
+                    : new Array<number>(deps.length);
+                this.fillVersions(deps, versions);
+                cached.versions = versions;
+                cached.nonBooleanGeneration = nbGen;
+                cached.result = result;
+            } else {
+                const versions = new Array<number>(deps.length);
+                this.fillVersions(deps, versions);
+                this.setEvaluationCache(normalized, versions, 0, nbGen, result);
             }
-            this.evaluationCache.set(normalized, { signature, result });
             return result;
         } catch (error) {
-            Logger.warn(`Failed to evaluate condition: ${expression}. Error: ${error}`);
-            return true; // Default to visible if evaluation fails
+
+            const key = `${warnKeyPrefix}${fallbackOnFailure}|${expression.trim()}`;
+            if (!this.warnedExpressions.has(key)) {
+                this.warnedExpressions.add(key);
+                Logger.warn(
+                    `Failed to evaluate condition: ${expression}. ` +
+                    `Treating as ${fallbackOnFailure ? 'true' : 'false'}. Error: ${error}`
+                );
+            }
+            return fallbackOnFailure ? 2 : 0;
         }
     }
 
-    /**
-     * Parse condition expression into AST
-     */
+    private cacheAst(normalized: string, node: ConditionNode, deps?: string[]): void {
+        ConditionEvaluator.evictOldestBatch(
+            this.astCache,
+            ConditionEvaluator.MAX_AST_CACHE_SIZE
+        );
+        this.astCache.set(normalized, node);
+        ConditionEvaluator.evictOldestBatch(
+            this.expressionVariableDeps,
+            ConditionEvaluator.MAX_AST_CACHE_SIZE
+        );
+        this.expressionVariableDeps.set(normalized, deps ?? this.collectVariableDeps(node));
+    }
+
     private parseExpression(expression: string): ConditionNode {
-        const normalized = this.normalizeExpression(expression);
+        return this.parseNormalizedExpression(this.normalizeExpression(expression));
+    }
+
+    private parseNormalizedExpression(normalized: string): ConditionNode {
 
         if (normalized === '') {
             const literalTrue: ConditionNode = {
@@ -136,8 +431,7 @@ export class ConditionEvaluator {
                 literalKind: 'boolean',
                 rawValue: 'true'
             };
-            this.astCache.set(normalized, literalTrue);
-            this.expressionVariableDeps.set(normalized, []);
+            this.cacheAst(normalized, literalTrue, []);
             return literalTrue;
         }
 
@@ -146,66 +440,108 @@ export class ConditionEvaluator {
             return cached;
         }
 
-        // Parse OR expressions (lowest precedence)
-        const orMatch = this.findOperator(normalized, '||');
-        if (orMatch) {
-            const result: ConditionNode = {
-                type: 'OR',
-                left: this.parseExpression(orMatch.left),
-                right: this.parseExpression(orMatch.right)
-            };
-            this.astCache.set(normalized, result);
-            this.expressionVariableDeps.set(normalized, this.collectVariableDeps(result));
-            return result;
+        if (ConditionEvaluator.isSimpleWordToken(normalized)) {
+            const literalNode = this.parseLiteral(normalized);
+            this.cacheAst(
+                normalized,
+                literalNode,
+                literalNode.type === 'VARIABLE' && literalNode.variable ? [literalNode.variable] : []
+            );
+            return literalNode;
         }
 
-        // Parse AND expressions
-        const andMatch = this.findOperator(normalized, '&&');
-        if (andMatch) {
-            const result: ConditionNode = {
-                type: 'AND',
-                left: this.parseExpression(andMatch.left),
-                right: this.parseExpression(andMatch.right)
-            };
-            this.astCache.set(normalized, result);
-            this.expressionVariableDeps.set(normalized, this.collectVariableDeps(result));
-            return result;
+        const mask = normalized.indexOf('"') === -1 ? null : this.quoteMask(normalized);
+
+        const orParts = this.splitTopLevel(normalized, '||', mask);
+        if (orParts) {
+            return this.buildOperatorChain(normalized, orParts, 'OR', false);
         }
 
-        // Parse NOT expressions
+        const andParts = this.splitTopLevel(normalized, '&&', mask);
+        if (andParts) {
+            return this.buildOperatorChain(normalized, andParts, 'AND', true);
+        }
+
         if (normalized.startsWith('!')) {
-            const result: ConditionNode = {
-                type: 'NOT',
-                left: this.parseExpression(normalized.substring(1).trim())
-            };
-            this.astCache.set(normalized, result);
-            this.expressionVariableDeps.set(normalized, this.collectVariableDeps(result));
+            const inner = normalized.substring(1).trim();
+            const normalizedInner = this.normalizeExpression(inner);
+            const child = this.parseNormalizedExpression(normalizedInner);
+            const result: ConditionNode = { type: 'NOT', left: child };
+
+            const childDeps = this.expressionVariableDeps.get(normalizedInner);
+            this.cacheAst(normalized, result, childDeps);
             return result;
         }
 
-        // Parse comparison expressions
-        const comparisonMatch = this.findComparison(normalized);
+        const comparisonMatch = this.findComparison(normalized, mask);
         if (comparisonMatch) {
             const result: ConditionNode = {
                 type: 'COMPARISON',
-                left: this.parseExpression(comparisonMatch.left),
-                right: this.parseExpression(comparisonMatch.right),
+                left: this.parseRelationOperand(comparisonMatch.left),
+                right: this.parseRelationOperand(comparisonMatch.right),
                 operator: comparisonMatch.operator as any
             };
-            this.astCache.set(normalized, result);
-            this.expressionVariableDeps.set(normalized, this.collectVariableDeps(result));
+            this.cacheAst(normalized, result);
             return result;
         }
 
-        // Parse literals and variables
         const literalNode = this.parseLiteral(normalized);
-        this.astCache.set(normalized, literalNode);
-        this.expressionVariableDeps.set(normalized, this.collectVariableDeps(literalNode));
+        this.cacheAst(normalized, literalNode);
         return literalNode;
+    }
+
+    private buildOperatorChain(
+        normalized: string,
+        parts: string[],
+        type: 'AND' | 'OR',
+        identity: boolean
+    ): ConditionNode {
+        const deps = new Set<string>();
+        let node: ConditionNode | null = null;
+
+        for (const part of parts) {
+            if (part === '') {
+                const child = this.danglingOperandNode(identity);
+                node = node === null ? child : { type, left: node, right: child };
+                continue;
+            }
+            const normalizedPart = this.normalizeExpression(part);
+            const child = this.parseNormalizedExpression(normalizedPart);
+
+            const childDeps = this.expressionVariableDeps.get(normalizedPart);
+            if (childDeps !== undefined) {
+                for (let i = 0; i < childDeps.length; i++) {
+                    deps.add(childDeps[i]);
+                }
+            } else {
+                ConditionEvaluator.collectVariableDepsInto(child, deps);
+            }
+            node = node === null ? child : { type, left: node, right: child };
+        }
+
+        const result = node ?? this.danglingOperandNode(identity);
+        this.cacheAst(normalized, result, Array.from(deps).sort());
+        return result;
+    }
+
+    private parseRelationOperand(text: string): ConditionNode {
+        const node = this.parseExpression(text);
+        if (node.type !== 'VARIABLE' && node.type !== 'LITERAL') {
+            throw new Error(
+                `Relational operand must be a bare symbol or literal ` +
+                `(Kconfiglib _expect_sym); got ${node.type}: ${text}`
+            );
+        }
+        return node;
     }
 
     private collectVariableDeps(root: ConditionNode): string[] {
         const deps = new Set<string>();
+        ConditionEvaluator.collectVariableDepsInto(root, deps);
+        return Array.from(deps).sort();
+    }
+
+    private static collectVariableDepsInto(root: ConditionNode, deps: Set<string>): void {
         const stack: ConditionNode[] = [root];
 
         while (stack.length > 0) {
@@ -223,27 +559,93 @@ export class ConditionEvaluator {
                 stack.push(node.right);
             }
         }
-
-        return Array.from(deps).sort();
     }
 
-    private buildExpressionSignature(variableNames: string[]): string {
-        if (!variableNames || variableNames.length === 0) {
-            return 'const';
+    private setEvaluationCache(
+        normalized: string,
+        versions: number[] | undefined,
+        singleVersion: number,
+        nonBooleanGeneration: number,
+        result: number
+    ): void {
+        ConditionEvaluator.evictOldestBatch(
+            this.evaluationCache,
+            ConditionEvaluator.MAX_RESULT_CACHE_SIZE
+        );
+        this.evaluationCache.set(normalized, {
+            versions,
+            singleVersion,
+            nonBooleanGeneration,
+            nonBooleanCheckedGen: this.nonBooleanSymbols.size > 0 ? this.nonBooleanGeneration : -1,
+            hasNonBooleanDep: nonBooleanGeneration !== -1,
+            result,
+        });
+    }
+
+    private resolveNonBooleanGeneration(deps: string[], cached?: EvaluationCacheEntry): number {
+        if (this.nonBooleanSymbols.size === 0) {
+            return -1;
         }
-        const parts = new Array<string>(variableNames.length + 1);
-        parts[0] = `v${this.contextVersion}`;
-        for (let i = 0; i < variableNames.length; i++) {
-            const name = variableNames[i];
-            const version = this.symbolVersions.get(name) || 0;
-            parts[i + 1] = `${name}:${version}`;
+        if (cached !== undefined && cached.nonBooleanCheckedGen === this.nonBooleanGeneration) {
+            return cached.hasNonBooleanDep ? this.nonBooleanGeneration : -1;
         }
-        return parts.join('|');
+        let hasNonBoolean = false;
+        for (let i = 0; i < deps.length; i++) {
+            if (this.nonBooleanSymbols.has(deps[i])) {
+                hasNonBoolean = true;
+                break;
+            }
+        }
+        if (cached !== undefined) {
+            cached.nonBooleanCheckedGen = this.nonBooleanGeneration;
+            cached.hasNonBooleanDep = hasNonBoolean;
+        }
+        return hasNonBoolean ? this.nonBooleanGeneration : -1;
+    }
+
+    private areVersionsMatched(deps: string[], cachedVersions: number[] | undefined): boolean {
+        if (!cachedVersions || cachedVersions.length !== deps.length) {
+            return false;
+        }
+        for (let i = 0; i < deps.length; i++) {
+            if ((this.symbolVersions.get(deps[i]) || 0) !== cachedVersions[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private fillVersions(deps: string[], target: number[]): void {
+        for (let i = 0; i < deps.length; i++) {
+            target[i] = this.symbolVersions.get(deps[i]) || 0;
+        }
+    }
+
+    private static evictOldestBatch<K, V>(map: Map<K, V>, maxSize: number): void {
+        if (map.size < maxSize) {
+            return;
+        }
+        const evictCount = Math.max(1, Math.floor(map.size * 0.2));
+        let removed = 0;
+        for (const key of map.keys()) {
+            map.delete(key);
+            removed++;
+            if (removed >= evictCount) {
+                break;
+            }
+        }
     }
 
     private bumpSymbolVersion(symbol: string): void {
+        this.revision++;
         const prev = this.symbolVersions.get(symbol) || 0;
         this.symbolVersions.set(symbol, prev + 1);
+        if (this.bumpLog.length >= ConditionEvaluator.BUMP_LOG_LIMIT) {
+            this.bumpLogBase += this.bumpLog.length;
+            this.bumpLog = [];
+        }
+        this.bumpLog.push(symbol);
+        this.symbolBumpSeq.set(symbol, this.bumpLogBase + this.bumpLog.length);
     }
 
     private areValuesEqual(a: any, b: any): boolean {
@@ -254,22 +656,104 @@ export class ConditionEvaluator {
         if (!expression) {
             return '';
         }
-        let normalized = expression.trim();
-        normalized = this.removeOuterParentheses(normalized);
+        const cached = this.normalizeCache.get(expression);
+        if (cached !== undefined) {
+            return cached;
+        }
+        const normalized = this.removeOuterParentheses(expression.trim());
+        ConditionEvaluator.evictOldestBatch(
+            this.normalizeCache,
+            ConditionEvaluator.MAX_QUOTE_MASK_CACHE_SIZE
+        );
+        this.normalizeCache.set(expression, normalized);
         return normalized;
     }
 
-    /**
-     * Remove outer parentheses if they wrap the entire expression
-     */
+    private quoteMask(expression: string): Uint8Array {
+        const cached = this.quoteMaskCache.get(expression);
+        if (cached) {
+            return cached;
+        }
+        const mask = ConditionEvaluator.computeQuoteMask(expression);
+        ConditionEvaluator.evictOldestBatch(
+            this.quoteMaskCache,
+            ConditionEvaluator.MAX_QUOTE_MASK_CACHE_SIZE
+        );
+        this.quoteMaskCache.set(expression, mask);
+        return mask;
+    }
+
+    private static computeQuoteMask(expression: string): Uint8Array {
+        const mask = new Uint8Array(expression.length);
+        let i = 0;
+
+        while (i < expression.length) {
+            if (expression[i] !== '"') {
+                i++;
+                continue;
+            }
+            const start = i;
+            i++;
+            let closed = false;
+            while (i < expression.length) {
+                if (expression[i] === '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (expression[i] === '"') {
+                    i++;
+                    closed = true;
+                    break;
+                }
+                i++;
+            }
+            const end = closed ? Math.min(i, expression.length) : expression.length;
+            mask.fill(1, start, end);
+            if (!closed) {
+                break;
+            }
+        }
+
+        return mask;
+    }
+
+    private static readStringLiteral(expression: string, from: number): { value: string; end: number } | null {
+        let i = from + 1;
+        let value = '';
+
+        while (i < expression.length) {
+            const ch = expression[i];
+            if (ch === '\\') {
+                if (i + 1 >= expression.length) {
+                    return null;
+                }
+                value += expression[i + 1];
+                i += 2;
+                continue;
+            }
+            if (ch === '"') {
+                return { value, end: i + 1 };
+            }
+            value += ch;
+            i++;
+        }
+
+        return null;
+    }
+
     private removeOuterParentheses(expression: string): string {
         let trimmed = expression.trim();
 
-        while (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+        while (trimmed.length >= 2 && trimmed.startsWith('(') && trimmed.endsWith(')')) {
+
+            const mask = trimmed.indexOf('"') === -1 ? null : this.quoteMask(trimmed);
             let depth = 0;
             let canStrip = true;
 
             for (let i = 0; i < trimmed.length; i++) {
+                if (mask !== null && mask[i]) {
+                    continue;
+                }
                 const ch = trimmed[i];
 
                 if (ch === '(') {
@@ -293,113 +777,221 @@ export class ConditionEvaluator {
         return trimmed;
     }
 
-    /**
-     * Find operator at the top level (not inside parentheses)
-     */
-    private findOperator(expression: string, operator: string): { left: string; right: string } | null {
-        // Logger.debug(`[FIND_OP] Looking for "${operator}" in "${expression}"`);
+    private splitTopLevel(expression: string, operator: string, mask: Uint8Array | null): string[] | null {
         let depth = 0;
-        let lastFoundIndex = -1;
+        let segmentStart = 0;
+        let found = false;
+        const parts: string[] = [];
 
-        // 从左向右扫描，正确处理括号嵌套
-        for (let i = 0; i < expression.length - operator.length + 1; i++) {
-            if (expression[i] === '(') {
-                depth++;
-                // Logger.debug(`[FIND_OP] At index ${i}, char='(', depth=${depth}`);
-            } else if (expression[i] === ')') {
-                depth--;
-                // Logger.debug(`[FIND_OP] At index ${i}, char=')', depth=${depth}`);
-            } else if (depth === 0 && expression.substring(i, i + operator.length) === operator) {
-                // Logger.debug(`[FIND_OP] Found "${operator}" at index ${i}, depth=${depth}`);
-                lastFoundIndex = i;
-                // 继续寻找最后一个操作符（优先右结合）
+        for (let i = 0; i < expression.length; i++) {
+            if (mask !== null && mask[i]) {
+                continue;
             }
+            const ch = expression[i];
+            if (ch === '(') {
+                depth++;
+                continue;
+            }
+            if (ch === ')') {
+                depth--;
+                continue;
+            }
+            if (depth !== 0 || i + operator.length > expression.length) {
+                continue;
+            }
+            if (!expression.startsWith(operator, i)) {
+                continue;
+            }
+
+            const prevCh = expression.charAt(i - 1);
+            const nextCh = expression.charAt(i + operator.length);
+            if (prevCh === operator[0] || nextCh === operator[operator.length - 1]) {
+                continue;
+            }
+            parts.push(expression.substring(segmentStart, i).trim());
+            segmentStart = i + operator.length;
+            i += operator.length - 1;
+            found = true;
         }
 
-        if (lastFoundIndex !== -1) {
-            const result = {
-                left: expression.substring(0, lastFoundIndex).trim(),
-                right: expression.substring(lastFoundIndex + operator.length).trim()
-            };
-            // Logger.debug(`[FIND_OP] Split: left="${result.left}", right="${result.right}"`);
-            return result;
+        if (!found) {
+            return null;
         }
-
-        // Logger.debug(`[FIND_OP] Operator "${operator}" not found`);
-        return null;
+        parts.push(expression.substring(segmentStart).trim());
+        return parts;
     }
 
-    /**
-     * Find comparison operator at the top level
-     */
-    private findComparison(expression: string): { left: string; right: string; operator: string } | null {
-        const operators = ['!=', '>=', '<=', '=', '>', '<'];
-        
-        for (const op of operators) {
-            let depth = 0;
-            let lastFoundIndex = -1;
+    private findComparison(expression: string, mask: Uint8Array | null): { left: string; right: string; operator: string } | null {
+        const len = expression.length;
+        let depth = 0;
+        let neIdx = -1;
+        let geIdx = -1;
+        let leIdx = -1;
+        let eqIdx = -1;
+        let gtIdx = -1;
+        let ltIdx = -1;
 
-            for (let i = expression.length - op.length; i >= 0; i--) {
-                if (expression[i] === ')') {
-                    depth++;
-                } else if (expression[i] === '(') {
-                    depth--;
-                } else if (depth === 0 && expression.substring(i, i + op.length) === op) {
-                    lastFoundIndex = i;
-                    break;
+        for (let i = len - 1; i >= 0; i--) {
+
+            if (mask !== null && mask[i]) {
+                continue;
+            }
+            const code = expression.charCodeAt(i);
+            if (code === 41) { // ')'
+                depth++;
+                continue;
+            }
+            if (code === 40) { // '('
+                depth--;
+                continue;
+            }
+            if (depth !== 0) {
+                continue;
+            }
+            if (code === 61) { // '='
+                if (eqIdx === -1) {
+                    eqIdx = i;
+                }
+            } else if (code === 33) { // '!'
+                if (neIdx === -1 && i + 1 < len && expression.charCodeAt(i + 1) === 61) {
+                    neIdx = i;
+                }
+            } else if (code === 62) { // '>'
+                if (geIdx === -1 && i + 1 < len && expression.charCodeAt(i + 1) === 61) {
+                    geIdx = i;
+                }
+                if (gtIdx === -1) {
+                    gtIdx = i;
+                }
+            } else if (code === 60) { // '<'
+                if (leIdx === -1 && i + 1 < len && expression.charCodeAt(i + 1) === 61) {
+                    leIdx = i;
+                }
+                if (ltIdx === -1) {
+                    ltIdx = i;
                 }
             }
+        }
 
-            if (lastFoundIndex !== -1) {
-                return {
-                    left: expression.substring(0, lastFoundIndex).trim(),
-                    right: expression.substring(lastFoundIndex + op.length).trim(),
-                    operator: op
-                };
+        if (neIdx !== -1) {
+            const match = ConditionEvaluator.sliceComparison(expression, neIdx, '!=');
+            if (match !== null) {
+                return match;
+            }
+        }
+        if (geIdx !== -1) {
+            const match = ConditionEvaluator.sliceComparison(expression, geIdx, '>=');
+            if (match !== null) {
+                return match;
+            }
+        }
+        if (leIdx !== -1) {
+            const match = ConditionEvaluator.sliceComparison(expression, leIdx, '<=');
+            if (match !== null) {
+                return match;
+            }
+        }
+        if (eqIdx !== -1) {
+            const match = ConditionEvaluator.sliceComparison(expression, eqIdx, '=');
+            if (match !== null) {
+                return match;
+            }
+        }
+        if (gtIdx !== -1) {
+            const match = ConditionEvaluator.sliceComparison(expression, gtIdx, '>');
+            if (match !== null) {
+                return match;
+            }
+        }
+        if (ltIdx !== -1) {
+            const match = ConditionEvaluator.sliceComparison(expression, ltIdx, '<');
+            if (match !== null) {
+                return match;
             }
         }
 
         return null;
     }
 
-    /**
-     * Parse literal values and variables
-     */
+    private static sliceComparison(
+        expression: string,
+        index: number,
+        operator: string
+    ): { left: string; right: string; operator: string } | null {
+        const left = expression.substring(0, index).trim();
+        const right = expression.substring(index + operator.length).trim();
+        if (left === '' || right === '') {
+
+            return null;
+        }
+        return { left, right, operator };
+    }
+
+    private static isSimpleWordToken(text: string): boolean {
+        const len = text.length;
+        if (len === 0) {
+            return false;
+        }
+        for (let i = 0; i < len; i++) {
+            const c = text.charCodeAt(i);
+            const isWord =
+                (c >= 65 && c <= 90) ||  // A-Z
+                (c >= 97 && c <= 122) || // a-z
+                (c >= 48 && c <= 57) ||  // 0-9
+                c === 95;                // _
+            if (!isWord) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private danglingOperandNode(identity: boolean): ConditionNode {
+        return {
+            type: 'LITERAL',
+            value: identity,
+            literalKind: 'boolean',
+            rawValue: identity ? 'true' : 'false'
+        };
+    }
+
     private parseLiteral(expression: string): ConditionNode {
         expression = expression.trim();
 
-        // String literal
-        if (expression.startsWith('"') && expression.endsWith('"')) {
+        if (expression.startsWith('"')) {
+            const literal = ConditionEvaluator.readStringLiteral(expression, 0);
+            if (!literal) {
+                throw new Error(`Unterminated string literal: ${expression}`);
+            }
+            if (literal.end !== expression.length) {
+
+                throw new Error(`Unexpected trailing input after string literal: ${expression}`);
+            }
             return {
                 type: 'LITERAL',
-                value: expression.substring(1, expression.length - 1),
+                value: literal.value,
                 literalKind: 'string',
                 rawValue: expression
             };
         }
 
-        // Number literal
-        if (/^-?\d+$/.test(expression)) {
-            return {
-                type: 'LITERAL',
-                value: parseInt(expression),
-                literalKind: 'number',
-                rawValue: expression
-            };
+        if (expression.includes('"')) {
+            throw new Error(`Unterminated string literal: ${expression}`);
         }
 
-        // Hex literal
-        if (/^0x[0-9a-fA-F]+$/.test(expression)) {
-            return {
-                type: 'LITERAL',
-                value: parseInt(expression, 16),
-                literalKind: 'hex',
-                rawValue: expression
-            };
+        if (ConditionEvaluator.NUMERIC_START_RE.test(expression)) {
+            const numeric = this.tryConvertStringToNumber(expression);
+            if (numeric !== null) {
+                return {
+                    type: 'LITERAL',
+                    value: numeric,
+                    literalKind: /^[+-]?0[xX]/.test(expression) ? 'hex' : 'number',
+                    rawValue: expression
+                };
+            }
         }
 
-        // Boolean literals
-        if (expression === 'm' || expression === 'M') {
+        if (expression === 'm') {
             return {
                 type: 'LITERAL',
                 value: 'm',
@@ -426,286 +1018,296 @@ export class ConditionEvaluator {
             };
         }
 
-        // Variable reference
+        let parenDepth = 0;
+        for (const ch of expression) {
+            if (ch === '(') {
+                parenDepth++;
+            } else if (ch === ')') {
+                parenDepth--;
+                if (parenDepth < 0) {
+                    throw new Error(`Unbalanced parentheses: ${expression}`);
+                }
+            }
+        }
+        if (parenDepth !== 0) {
+            throw new Error(`Unbalanced parentheses: ${expression}`);
+        }
+
+        if (!KCONFIG_SYMBOL_FULL_RE.test(expression)) {
+            throw new Error(`Invalid symbol token: ${expression}`);
+        }
+
         return {
             type: 'VARIABLE',
             variable: expression
         };
     }
 
-    /**
-     * Evaluate AST node
-     */
-    private evaluateNode(node: ConditionNode): boolean {
+    private evaluateNode(node: ConditionNode): number {
         switch (node.type) {
-            case 'AND':
-                return this.evaluateNode(node.left!) && this.evaluateNode(node.right!);
-            
-            case 'OR':
-                return this.evaluateNode(node.left!) || this.evaluateNode(node.right!);
-            
+            case 'AND': {
+                const left = node.left ? this.evaluateNode(node.left) : 2;
+                if (left === 0) {
+                    return 0;
+                }
+                const right = node.right ? this.evaluateNode(node.right) : 2;
+                return left < right ? left : right;
+            }
+
+            case 'OR': {
+                const left = node.left ? this.evaluateNode(node.left) : 0;
+                if (left === 2) {
+                    return 2;
+                }
+                const right = node.right ? this.evaluateNode(node.right) : 0;
+                return left > right ? left : right;
+            }
+
             case 'NOT':
-                return !this.evaluateNode(node.left!);
-            
+                return 2 - this.evaluateNode(node.left!);
+
             case 'COMPARISON':
-                return this.evaluateComparison(node);
-            
+                return this.evaluateComparison(node) ? 2 : 0;
+
             case 'VARIABLE':
                 return this.evaluateVariable(node.variable!);
-            
+
             case 'LITERAL':
-                return this.toLiteral(node.value!);
-            
+                return this.toLiteralTri(node.value!, node.literalKind);
+
             default:
                 Logger.warn(`Unknown node type: ${node.type}`);
-                return true;
+                return 2;
         }
     }
 
-    /**
-     * Evaluate comparison node
-     */
     private evaluateComparison(node: ConditionNode): boolean {
-        const leftValue = this.getNodeValue(node.left!);
-        const rightValue = this.getNodeValue(node.right!);
-
-        const { left: leftNormalized, right: rightNormalized } = this.normalizeComparisonOperands(
-            leftValue,
-            rightValue,
-            node.left!,
-            node.right!
-        );
+        const left = this.resolveRelationOperand(node.left!);
+        const right = this.resolveRelationOperand(node.right!);
+        const comp = this.compareRelationOperands(left, right);
 
         switch (node.operator) {
             case '=':
-                return leftNormalized === rightNormalized;
+                return comp === 0;
             case '!=':
-                return leftNormalized !== rightNormalized;
+                return comp !== 0;
             case '>':
-                return this.toNumber(leftNormalized) > this.toNumber(rightNormalized);
+                return comp > 0;
             case '<':
-                return this.toNumber(leftNormalized) < this.toNumber(rightNormalized);
+                return comp < 0;
             case '>=':
-                return this.toNumber(leftNormalized) >= this.toNumber(rightNormalized);
+                return comp >= 0;
             case '<=':
-                return this.toNumber(leftNormalized) <= this.toNumber(rightNormalized);
+                return comp <= 0;
             default:
                 Logger.warn(`Unknown comparison operator: ${node.operator}`);
                 return true;
         }
     }
 
-    /**
-     * Get the actual value from a node
-     */
-    private getNodeValue(node: ConditionNode): any {
+    private static strcmp(a: string, b: string): number {
+        return a < b ? -1 : a > b ? 1 : 0;
+    }
+
+    private compareRelationOperands(left: RelationOperand, right: RelationOperand): number {
+        if (left.kind === 'string' && right.kind === 'string') {
+            return ConditionEvaluator.strcmp(left.str, right.str);
+        }
+        const leftNum = this.relationOperandToNumber(left);
+        const rightNum = this.relationOperandToNumber(right);
+        if (leftNum === null || rightNum === null) {
+            return ConditionEvaluator.strcmp(left.str, right.str);
+        }
+        return leftNum < rightNum ? -1 : leftNum > rightNum ? 1 : 0;
+    }
+
+    private relationOperandToNumber(operand: RelationOperand): number | null {
+        if (operand.kind === 'bool' || operand.kind === 'tristate') {
+            return operand.tri;
+        }
+        if (operand.num !== undefined) {
+            return Number.isFinite(operand.num) ? operand.num : null;
+        }
+        return this.parseIntWithBase(operand.str, ConditionEvaluator.TYPE_TO_BASE[operand.kind]);
+    }
+
+    private parseIntWithBase(text: string, base: number): number | null {
+        const value = text.trim();
+        if (value === '') {
+            return null;
+        }
+        if (base === 0) {
+
+            return this.tryConvertStringToNumber(value);
+        }
+
+        if (base === 10 || base === 16) {
+            const parsed = parseSymbolValueLiteral(value, base);
+            return parsed === null ? null : Number(parsed);
+        }
+        return null;
+    }
+
+    private resolveRelationOperand(node: ConditionNode): RelationOperand {
         switch (node.type) {
-            case 'VARIABLE':
-                return this.context[node.variable!];
             case 'LITERAL':
-                return node.value;
-            default:
-                return this.evaluateNode(node);
+                return this.literalRelationOperand(node);
+            case 'VARIABLE':
+                return this.variableRelationOperand(node.variable!);
+            default: {
+
+                const tri = this.evaluateNode(node);
+                return { kind: 'tristate', str: ConditionEvaluator.TRI_TO_STR[tri] ?? '', tri };
+            }
         }
     }
 
-    /**
-     * Evaluate variable reference
-     */
-    private evaluateVariable(variable: string): boolean {
-        const value = this.context[variable];
-        // Logger.debug(`[EVALUATOR] Variable ${variable} = ${value} (type: ${typeof value})`);
-        const result = this.toBoolean(value);
-        // Logger.debug(`[EVALUATOR] toBoolean(${value}) = ${result}`);
-        return result;
+    private literalRelationOperand(node: ConditionNode): RelationOperand {
+        if (node.literalKind === 'string') {
+            const text = String(node.value ?? '');
+            const tri = ConditionEvaluator.STR_TO_TRI[text];
+            if (tri !== undefined) {
+                return { kind: 'tristate', str: text, tri };
+            }
+            return { kind: 'unknown', str: text, tri: 0 };
+        }
+        if (node.literalKind === 'tristate' || node.literalKind === 'boolean') {
+
+            const tri = this.toLiteralTri(node.value);
+            return { kind: 'tristate', str: ConditionEvaluator.TRI_TO_STR[tri] ?? '', tri };
+        }
+        if (node.literalKind === 'number' || node.literalKind === 'hex') {
+            return {
+                kind: 'unknown',
+                str: node.rawValue ?? String(node.value),
+                num: Number(node.value),
+                tri: 0
+            };
+        }
+
+        return { kind: 'unknown', str: node.rawValue ?? String(node.value ?? ''), tri: 0 };
     }
 
-    /**
-     * Convert value to boolean
-     */
-    private toBoolean(value: any): boolean {
+    private variableRelationOperand(name: string): RelationOperand {
+        const declared = this.symbolTypes.get(name);
+        const hasEntry = Object.prototype.hasOwnProperty.call(this.context, name);
+        if (declared === undefined && !hasEntry) {
+            return { kind: 'unknown', str: name, tri: 0 };
+        }
+
+        const raw = this.context[name];
+        let kind: KconfigSymbolType = declared ?? 'unknown';
+        if (declared === undefined && !this.nonBooleanSymbols.has(name)) {
+
+            if (typeof raw === 'boolean') {
+                kind = 'bool';
+            } else if (
+                typeof raw === 'string' &&
+                ConditionEvaluator.STR_TO_TRI[raw.trim().toLowerCase()] !== undefined
+            ) {
+                kind = 'tristate';
+            }
+        }
+
+        if (kind === 'bool' || kind === 'tristate') {
+            const tri = this.toTriValue(raw);
+            return { kind, str: ConditionEvaluator.TRI_TO_STR[tri] ?? 'n', tri };
+        }
+        if (typeof raw === 'number') {
+
+            return { kind, str: String(raw), num: raw, tri: 0 };
+        }
+        if (typeof raw === 'boolean') {
+            return { kind, str: raw ? 'y' : 'n', tri: raw ? 2 : 0 };
+        }
+        if (raw === undefined || raw === null) {
+
+            return { kind, str: '', tri: 0 };
+        }
+        return { kind, str: String(raw).trim(), tri: 0 };
+    }
+
+    private evaluateVariable(variable: string): number {
+
+        if (this.nonBooleanSymbols.size > 0 && this.nonBooleanSymbols.has(variable)) {
+            const warnKey = `nonbool|${variable}`;
+            if (!this.warnedExpressions.has(warnKey)) {
+                this.warnedExpressions.add(warnKey);
+                Logger.warn(
+                    `Symbol ${variable} is not bool/tristate and is being evaluated in a logical ` +
+                    `context; it always evaluates to n there (Kconfiglib tri_value = 0). ` +
+                    `Comparisons such as ${variable} = "..." are unaffected.`
+                );
+            }
+            return 0;
+        }
+        return this.toTriValue(this.context[variable]);
+    }
+
+    private toTriValue(value: any): number {
         if (value === undefined || value === null) {
-            return false;
+            return 0;
         }
         if (typeof value === 'boolean') {
-            return value;
+            return value ? 2 : 0;
         }
         if (typeof value === 'number') {
-            return value !== 0;
+            if (value === 0) {
+                return 0;
+            }
+            return value === 1 ? 1 : 2;
         }
         if (typeof value === 'string') {
+            if (value === 'n' || value === '') {
+                return 0;
+            }
+            if (value === 'y') {
+                return 2;
+            }
+            if (value === 'm') {
+                return 1;
+            }
             const trimmed = value.trim();
             if (trimmed === '') {
-                return false;
+                return 0;
             }
 
             const lower = trimmed.toLowerCase();
             if (lower === 'y' || lower === 'yes' || lower === 'true' || lower === 'on') {
-                return true;
-            }
-            if (lower === 'm') {
-                return true;
-            }
-            if (lower === 'n' || lower === 'no' || lower === 'false' || lower === 'off') {
-                return false;
-            }
-
-            if (/^0x[0-9a-f]+$/i.test(trimmed)) {
-                return parseInt(trimmed, 16) !== 0;
-            }
-            if (/^-?\d+$/.test(trimmed)) {
-                return parseInt(trimmed, 10) !== 0;
-            }
-
-            return true;
-        }
-        return Boolean(value);
-    }
-
-    /**
-     * Convert value to literal boolean
-     */
-    private toLiteral(value: any): boolean {
-        if (typeof value === 'boolean') {
-            return value;
-        }
-        return this.toBoolean(value);
-    }
-
-    /**
-     * Convert value to number
-     */
-    private toNumber(value: any): number {
-        if (typeof value === 'number') {
-            return value;
-        }
-        if (typeof value === 'string') {
-            const lower = value.toLowerCase();
-            if (lower === 'y') {
                 return 2;
             }
             if (lower === 'm') {
                 return 1;
             }
-            if (lower === 'n') {
+            if (lower === 'n' || lower === 'no' || lower === 'false' || lower === 'off') {
                 return 0;
             }
-            if (value.startsWith('0x')) {
-                return parseInt(value, 16);
+
+            if (/^0x[0-9a-f]+$/i.test(trimmed)) {
+                const parsed = parseInt(trimmed, 16);
+                return parsed === 0 ? 0 : parsed === 1 ? 1 : 2;
             }
-            return parseInt(value) || 0;
+            if (/^-?\d+$/.test(trimmed)) {
+                const parsed = parseInt(trimmed, 10);
+                return parsed === 0 ? 0 : parsed === 1 ? 1 : 2;
+            }
+
+            return 2;
         }
+        return value ? 2 : 0;
+    }
+
+    private toLiteralTri(value: any, literalKind?: string): number {
         if (typeof value === 'boolean') {
-            return value ? 1 : 0;
-        }
-        return 0;
-    }
-
-    private normalizeComparisonValue(value: any, options?: { forceString?: boolean }): any {
-        if (value === undefined || value === null) {
-            return value;
-        }
-        if (typeof value === 'boolean') {
-            return value ? 'y' : 'n';
-        }
-        if (typeof value === 'number') {
-            return value;
-        }
-        if (typeof value === 'string') {
-            const trimmed = value.trim();
-            if (options?.forceString) {
-                return trimmed;
-            }
-            const lower = trimmed.toLowerCase();
-
-            if (lower === 'y' || lower === 'm' || lower === 'n') {
-                return lower;
-            }
-            if (lower === 'true') {
-                return 'y';
-            }
-            if (lower === 'false') {
-                return 'n';
-            }
-
-            const numericCandidate = this.tryConvertStringToNumber(trimmed);
-            if (numericCandidate !== null) {
-                return numericCandidate;
-            }
-
-            return trimmed;
-        }
-        return value;
-    }
-
-    private normalizeComparisonOperands(left: any, right: any, leftNode: ConditionNode, rightNode: ConditionNode): { left: any; right: any } {
-        const leftIsPlainString = this.isPlainStringValue(left);
-        const rightIsPlainString = this.isPlainStringValue(right);
-        const treatAsString = this.isStringLiteral(leftNode) || this.isStringLiteral(rightNode);
-        const forceString = treatAsString || leftIsPlainString || rightIsPlainString;
-
-        let leftNormalized = this.normalizeComparisonValue(left, { forceString });
-        let rightNormalized = this.normalizeComparisonValue(right, { forceString });
-
-        if (leftIsPlainString && typeof rightNormalized === 'number') {
-            rightNormalized = this.numericLiteralToString(rightNode, rightNormalized);
-        }
-        if (rightIsPlainString && typeof leftNormalized === 'number') {
-            leftNormalized = this.numericLiteralToString(leftNode, leftNormalized);
+            return value ? 2 : 0;
         }
 
-        if (typeof leftNormalized === 'number' && this.isTristateString(rightNormalized)) {
-            rightNormalized = this.tristateToNumber(rightNormalized);
-        } else if (typeof rightNormalized === 'number' && this.isTristateString(leftNormalized)) {
-            leftNormalized = this.tristateToNumber(leftNormalized);
+        if (literalKind === 'string') {
+            const text = value.trim();
+            const tri = ConditionEvaluator.STR_TO_TRI[text];
+            return tri !== undefined ? tri : 0;
         }
-
-        return { left: leftNormalized, right: rightNormalized };
-    }
-
-    private isPlainStringValue(value: any): boolean {
-        if (typeof value !== 'string') {
-            return false;
-        }
-        const trimmed = value.trim();
-        const lower = trimmed.toLowerCase();
-        if (lower === 'y' || lower === 'm' || lower === 'n') {
-            return false;
-        }
-        if (lower === 'true' || lower === 'false' || lower === 'on' || lower === 'off') {
-            return false;
-        }
-        if (this.tryConvertStringToNumber(trimmed) !== null) {
-            return false;
-        }
-        return true;
-    }
-
-    private isTristateString(value: any): value is string {
-        if (typeof value !== 'string') {
-            return false;
-        }
-        const lower = value.toLowerCase();
-        return lower === 'y' || lower === 'm' || lower === 'n';
-    }
-
-    private isStringLiteral(node: ConditionNode | undefined): boolean {
-        if (!node) {
-            return false;
-        }
-        return node.type === 'LITERAL' && node.literalKind === 'string';
-    }
-
-    private numericLiteralToString(node: ConditionNode | undefined, value: number): string {
-        if (node && node.type === 'LITERAL') {
-            if (node.literalKind === 'hex' && node.rawValue) {
-                return node.rawValue;
-            }
-            if (node.literalKind === 'number' && node.rawValue) {
-                return node.rawValue;
-            }
-        }
-        return String(value);
+        return this.toTriValue(value);
     }
 
     private tryConvertStringToNumber(value: string): number | null {
@@ -743,14 +1345,4 @@ export class ConditionEvaluator {
         return null;
     }
 
-    private tristateToNumber(value: string): number {
-        const lower = value.toLowerCase();
-        if (lower === 'y') {
-            return 2;
-        }
-        if (lower === 'm') {
-            return 1;
-        }
-        return 0;
-    }
 }

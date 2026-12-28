@@ -2,9 +2,9 @@
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
  You may obtain a copy of the License at
- 
+
     http://www.apache.org/licenses/LICENSE-2.0
- 
+
  Unless required by applicable law or agreed to in writing, software
  distributed under the License is distributed on an "AS IS" BASIS,
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -16,11 +16,17 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { Menu } from "../../../../../menuconfig/Menu";
 import { IconQuestion } from "@iconify-prerendered/vue-codicon";
+import ConfigHelpSection from "./ConfigHelpSection.vue";
 import { useMenuconfigStore } from "../../../store";
 import { storeToRefs } from "pinia";
 import { t } from "../../../i18n";
-
-type TriValue = "y" | "m" | "n";
+import {
+  TriValue,
+  normalizeTriValue,
+  computeAllowedOptions,
+  ensureAllowed as ensureAllowedInOptions,
+  nextValue as nextTriValue,
+} from "../../shared/tristate";
 
 interface Props {
   config: Menu;
@@ -32,50 +38,9 @@ const emit = defineEmits<{ change: [value: TriValue] }>();
 const store = useMenuconfigStore();
 const { closeAllHelpTimestamp } = storeToRefs(store);
 
-const normalizeTriValue = (value: any): TriValue => {
-  if (typeof value === "string") {
-    const lower = value.toLowerCase();
-    if (lower === "y" || lower === "m" || lower === "n") {
-      return lower as TriValue;
-    }
-    if (lower === "true" || lower === "2") {
-      return "y";
-    }
-    if (lower === "1") {
-      return "m";
-    }
-    return "n";
-  }
-  if (typeof value === "number") {
-    if (value >= 2) {
-      return "y";
-    }
-    if (value === 1) {
-      return "m";
-    }
-    return "n";
-  }
-  if (typeof value === "boolean") {
-    return value ? "y" : "n";
-  }
-  return "n";
-};
+const allowedOptions = computed<TriValue[]>(() => computeAllowedOptions(props.config.allowedTristateValues));
 
-const allowedOptions = computed<TriValue[]>(() => {
-  const allowed = props.config.allowedTristateValues;
-  if (allowed && allowed.length > 0) {
-    return allowed.map((item: 'n' | 'm' | 'y') => normalizeTriValue(item)) as TriValue[];
-  }
-  return ["n", "m", "y"];
-});
-
-const ensureAllowed = (value: TriValue): TriValue => {
-  const options = allowedOptions.value;
-  if (options.includes(value)) {
-    return value;
-  }
-  return options[0] ?? "n";
-};
+const ensureAllowed = (value: TriValue): TriValue => ensureAllowedInOptions(value, allowedOptions.value);
 
 const localValue = ref<TriValue>(ensureAllowed(normalizeTriValue(props.config.value)));
 const isHelpVisible = ref(false);
@@ -94,24 +59,11 @@ const badgeSymbol = computed(() => {
   }
 });
 
-const nextValue = (value: TriValue): TriValue => {
-  const options = allowedOptions.value;
-  if (options.length === 0) {
-    return value;
-  }
-  const currentIndex = options.indexOf(value);
-  if (currentIndex === -1) {
-    return options[0];
-  }
-  const nextIndex = (currentIndex + 1) % options.length;
-  return options[nextIndex];
-};
-
 function cycleValue() {
   if (isToggleDisabled.value) {
     return;
   }
-  const updated = nextValue(localValue.value);
+  const updated = nextTriValue(localValue.value, allowedOptions.value);
   localValue.value = updated;
   emit("change", updated);
 }
@@ -132,7 +84,7 @@ watch(
 
 watch(isReadonly, (readonly) => {
   if (readonly) {
-    nextTick(() => {
+    void nextTick(() => {
       localValue.value = ensureAllowed(normalizeTriValue(props.config.value));
     });
   }
@@ -177,53 +129,7 @@ watch(closeAllHelpTimestamp, () => {
       </div>
     </div>
 
-    <div v-show="isHelpVisible" class="help-section">
-      <p class="help-kconfig-title">
-        <strong>Name:</strong> {{ props.config.name }}
-      </p>
-
-      <p v-if="props.config.prompt" class="help-kconfig-title">
-        <strong>Prompt:</strong> {{ props.config.prompt }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Type:</strong> {{ props.config.type }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Value:</strong> {{ localValue }}
-      </p>
-
-      <div v-if="props.config.help" class="help-kconfig-title">
-        <strong>Help:</strong>
-        <div class="help-content" v-html="props.config.help" />
-      </div>
-
-      <p v-if="props.config.directDepExpr" class="help-kconfig-title">
-        <strong>Direct dependencies:</strong><br>
-        {{ props.config.directDepExpr }}
-      </p>
-
-      <div class="help-kconfig-title">
-        <p v-if="props.config.sourceFile && props.config.linenr">
-          <strong>At:</strong> {{ props.config.sourceFile }}:{{ props.config.linenr }}
-        </p>
-        <p v-else-if="props.config.sourceFile">
-          <strong>Source:</strong> {{ props.config.sourceFile }}
-        </p>
-
-        <p v-if="props.config.menuPath">
-          <strong>Menu path:</strong> {{ props.config.menuPath }}
-        </p>
-
-        <div v-if="props.config.sourceFiles && props.config.sourceFiles.length > 0">
-          <strong>Includes:</strong>
-          <ul style="margin: 5px 0; padding-left: 20px;">
-            <li v-for="(file, index) in props.config.sourceFiles" :key="index">{{ file }}</li>
-          </ul>
-        </div>
-      </div>
-    </div>
+    <ConfigHelpSection v-show="isHelpVisible" :config="props.config" :display-value="localValue" />
   </div>
 </template>
 
@@ -263,7 +169,6 @@ watch(closeAllHelpTimestamp, () => {
   margin-right: 9px;
 }
 
-
 .tristate-button.binary {
   width: 18px;
   height: 18px;
@@ -298,7 +203,6 @@ watch(closeAllHelpTimestamp, () => {
   height: 14px;
   color: var(--vscode-settings-checkboxForeground, #cccccc);
 }
-
 
 .tristate-button:disabled {
   cursor: not-allowed;
@@ -366,7 +270,7 @@ watch(closeAllHelpTimestamp, () => {
   margin-top: 4px;
   color: var(--vscode-foreground);
 }
-</style>
+
 .tristate-button.y:not(:disabled):hover {
   background: var(--vscode-button-hoverBackground);
   border-color: var(--vscode-button-hoverBackground);
@@ -417,3 +321,4 @@ watch(closeAllHelpTimestamp, () => {
   background: var(--vscode-button-activeBackground);
   border-color: var(--vscode-button-activeBackground);
 }
+</style>

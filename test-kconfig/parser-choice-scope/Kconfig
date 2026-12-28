@@ -1,0 +1,112 @@
+
+mainmenu "Parser choice scope"
+
+config IF_GATE
+	bool "if gate"
+	default y
+
+choice IF_IN_CHOICE
+	prompt "if inside choice"
+	default OPT_UNGATED
+
+config OPT_UNGATED
+	bool "ungated option"
+
+if IF_GATE
+
+config OPT_GATED
+	bool "gated option"
+
+endif
+
+endchoice
+
+choice SOURCE_IN_CHOICE
+	prompt "source inside choice"
+	default SRC_OPT_A
+
+config SRC_OPT_LOCAL
+	bool "local option"
+
+source "choice-members.kconfig"
+
+endchoice
+
+config PROMPT_ONLY
+	bool
+	prompt "prompt on its own line"
+	default y
+
+config PROMPT_WITH_COND
+	bool
+	prompt "conditional standalone prompt" if IF_GATE
+
+choice HASHED_CHOICE # named choice with a trailing comment
+	prompt "choice with a hashed header"
+	default HASHED_OPT_A
+
+config HASHED_OPT_A
+	bool "hashed option A"
+
+config HASHED_OPT_B
+	bool "hashed option B"
+
+endchoice
+
+menu "hashed menu" # trailing comment on a menu
+
+comment "hashed comment" # trailing comment on a comment
+
+config IN_HASHED_MENU
+	bool "in hashed menu"
+
+endmenu
+
+config	TAB_SYMBOL
+	bool "tab separated config"
+	default y
+
+config TAB_COND_GATE
+	bool "tab if gate"
+	default y
+
+if	TAB_COND_GATE
+
+config TAB_IF_INNER
+	bool "inside a tab separated if"
+
+endif
+
+menu	"tab menu"
+
+config TAB_IN_MENU
+	bool "inside a tab separated menu"
+
+endmenu
+
+choice PLAIN_CHOICE
+	prompt "plain choice"
+	default PLAIN_OPT_B
+
+config PLAIN_OPT_A
+	bool "plain option A"
+
+config PLAIN_OPT_B
+	bool "plain option B"
+
+config PLAIN_OPT_C
+	bool "plain option C"
+
+endchoice
+
+choice OPTIONAL_CHOICE
+	prompt "optional choice"
+	optional
+
+config OPTIONAL_OPT_A
+	bool "optional option A"
+
+config OPTIONAL_OPT_B
+	bool "optional option B"
+
+endchoice

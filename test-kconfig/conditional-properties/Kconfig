@@ -1,9 +1,6 @@
-# Conditional attribute testing
-# Test if condition, visible if, condition prompt, condition default, condition select
 
 mainmenu "Conditional attribute testing"
 
-# ==================== Basic configuration ====================
 config ARCH_ARM
     bool "ARM architecture"
     default n
@@ -29,7 +26,6 @@ config OPTIMIZATION_LEVEL
     range 0 3
     default 0
 
-# ==================== Test 1: Conditional prompt ====================
 menu "Test 1: Conditional Prompt"
 
 config FEATURE_WITH_COND_PROMPT_1
@@ -59,7 +55,6 @@ config FEATURE_WITH_COND_PROMPT_4
 
 endmenu
 
-# ==================== Test 2: Multiple conditions default ====================
 menu "Test 2: Multi-condition default (conditional default value)"
 
 config STACK_SIZE
@@ -98,7 +93,6 @@ config ENABLE_FEATURE_X
 
 endmenu
 
-# ==================== Test 3: Condition select ====================
 menu "Test 3: Conditional select"
 
 config BASE_FEATURE_1
@@ -132,7 +126,6 @@ config ADVANCED_SENSOR
 
 endmenu
 
-# ==================== Test 4: visible if ====================
 menu "Test 4: visible if"
 
 config VISIBLE_CONTAINER
@@ -179,7 +172,6 @@ endmenu
 
 endmenu
 
-# ==================== Test 5: Complex conditions in if blocks ====================
 menu "Test 5: Complex conditions in if blocks"
 
 config ENABLE_NETWORK
@@ -190,7 +182,6 @@ config ENABLE_USB
     bool "Enable USB"
     default n
 
-# if block uses &&
 if ARCH_ARM && DEBUG_MODE
 
 config ARM_DEBUG_1
@@ -203,7 +194,6 @@ config ARM_DEBUG_2
 
 endif
 
-# if block uses ||
 if ENABLE_NETWORK || ENABLE_USB
 
 config PERIPHERAL_SUPPORT
@@ -214,7 +204,6 @@ config PERIPHERAL_SUPPORT
 
 endif
 
-# if block uses !
 if !RELEASE_MODE
 
 config TESTING_FEATURES
@@ -225,7 +214,6 @@ config TESTING_FEATURES
 
 endif
 
-# if blocks use complex expressions
 if (ARCH_ARM || ARCH_RISCV) && DEBUG_MODE
 
 config CROSS_PLATFORM_DEBUG
@@ -236,7 +224,6 @@ endif
 
 endmenu
 
-# ==================== Test 6: Conditional expression of range ====================
 menu "Test 6: range conditional expression"
 
 config BUFFER_SIZE
@@ -250,7 +237,6 @@ config BUFFER_SIZE
 
 endmenu
 
-# ==================== Test 7: Combining multiple conditional attributes ====================
 menu "Test 7: Multiple conditional attribute combinations"
 
 config COMBO_FEATURE
@@ -267,7 +253,6 @@ config COMBO_FEATURE
 
 endmenu
 
-# ==================== Test 8: Nested conditional blocks ====================
 menu "Test 8: Nested conditional blocks"
 
 if ARCH_ARM
@@ -298,7 +283,6 @@ endif # ARCH_ARM
 
 endmenu
 
-# ==================== Test 9: Negating combined conditional attributes ====================
 menu "Test 9: Negating combined conditional attributes"
 
 config FEATURE_SMP_MODE

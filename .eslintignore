@@ -3,5 +3,3 @@ node_modules/
 *.js
 webpack.config.js
 out/
-src/menuconfig/Menu.ts
-src/views/menuconfig/store.ts

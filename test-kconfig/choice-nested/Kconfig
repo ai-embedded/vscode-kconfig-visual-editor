@@ -1,0 +1,39 @@
+
+mainmenu "Nested choice"
+
+choice OUTER
+    prompt "Outer bus width"
+    default BUS_32
+
+config BUS_8
+    bool "8 bit"
+    help
+      Outer choice member. Selecting it makes BUS_32=n, which hides the
+      nested INNER choice (it depends on BUS_32).
+
+config BUS_16
+    bool "16 bit"
+
+config BUS_32
+    bool "32 bit"
+    help
+      Default outer member. The nested choice below depends on it, so the
+      inner choice is only visible while this one is selected.
+
+choice INNER
+    prompt "Inner timing"
+    depends on BUS_32
+    default TIMING_FAST
+
+config TIMING_FAST
+    bool "fast"
+
+config TIMING_SLOW
+    bool "slow"
+
+endchoice
+endchoice
+
+config AFTER
+    bool "After nested choice"
+    default y if TIMING_FAST

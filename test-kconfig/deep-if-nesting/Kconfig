@@ -1,0 +1,45 @@
+
+mainmenu "Deep if nesting"
+
+config L1
+    bool "Level 1"
+    default y
+
+config L2
+    bool "Level 2"
+    default y
+
+config L3
+    bool "Level 3"
+    default y
+
+config L4
+    bool "Level 4"
+    default y
+
+config L5
+    bool "Level 5"
+    default y
+
+if L1
+if L2
+if L3
+if L4
+if L5
+config FIFTH_LEVEL
+    bool "Visible only when all five levels are true"
+    default y
+    help
+      The only symbol inside the five nested if blocks. Any one of L1..L5
+      being n hides it (official: visibility=False, value='n').
+endif
+endif
+endif
+endif
+endif
+
+config AFTER
+    bool "After the nested blocks"
+    default y
+    help
+      Outside every if block, so it stays visible regardless of L1..L5.

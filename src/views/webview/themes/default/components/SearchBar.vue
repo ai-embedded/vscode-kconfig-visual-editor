@@ -2,9 +2,9 @@
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
  You may obtain a copy of the License at
- 
+
     http://www.apache.org/licenses/LICENSE-2.0
- 
+
  Unless required by applicable law or agreed to in writing, software
  distributed under the License is distributed on an "AS IS" BASIS,
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -12,24 +12,33 @@
  limitations under the License.
 -->
 
+<script lang="ts">
+
+const autoFocusDoneStores = new WeakSet<object>();
+</script>
+
 <script setup lang="ts">
 import { storeToRefs } from "pinia";
 import { useMenuconfigStore } from "../../../store";
-import { onMounted } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { IconChevronDown, IconChevronUp, IconEyeClosed } from "@iconify-prerendered/vue-codicon";
 import { t } from "../../../i18n";
+import { isSearchActive as isSearchKeywordActive } from "../../shared/searchKeyword";
 
 const store = useMenuconfigStore();
 
 const { searchString, textDictionary } = storeToRefs(store);
 
+const searchActive = computed(() => isSearchKeywordActive(searchString.value));
+
+const searchInputRef = ref<HTMLInputElement | null>(null);
+
 onMounted(() => {
-  const inputElement = document.querySelector(
-    ".search-input"
-  ) as HTMLInputElement;
-  if (inputElement) {
-    inputElement.focus();
+  if (autoFocusDoneStores.has(store)) {
+    return;
   }
+  autoFocusDoneStores.add(store);
+  searchInputRef.value?.focus();
 });
 </script>
 
@@ -37,6 +46,7 @@ onMounted(() => {
   <div class="search-container">
     <div class="search-wrapper">
       <input
+        ref="searchInputRef"
         v-model="searchString"
         type="search"
         name="search"
@@ -46,12 +56,12 @@ onMounted(() => {
       />
     </div>
 
-    <!-- 工具栏按钮组 -->
     <div class="toolbar-divider"></div>
     <div class="toolbar-group">
       <button
         class="icon-button"
         @click="store.expandAllMenus"
+        :disabled="searchActive"
         :title="t('toolbar.expandAll')"
       >
         <IconChevronDown />
@@ -59,6 +69,7 @@ onMounted(() => {
       <button
         class="icon-button"
         @click="store.collapseAllMenus"
+        :disabled="searchActive"
         :title="t('toolbar.collapseAll')"
       >
         <IconChevronUp />
@@ -135,7 +146,6 @@ onMounted(() => {
   box-shadow: 0 0 0 1px var(--vscode-focusBorder, #007acc);
 }
 
-/* 浅色主题优化 */
 :global(.vscode-light) .search-input {
   border-color: rgba(0, 0, 0, 0.25);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -151,7 +161,6 @@ onMounted(() => {
   box-shadow: 0 0 0 1px var(--vscode-focusBorder, #007acc), 0 1px 3px rgba(0, 0, 0, 0.1);
 }
 
-/* 深色主题优化 */
 :global(.vscode-dark) .search-input {
   border-color: rgba(255, 255, 255, 0.18);
 }
@@ -199,12 +208,17 @@ onMounted(() => {
   transition: background-color 0.1s ease;
 }
 
-.icon-button:hover {
+.icon-button:hover:not(:disabled) {
   background-color: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
 }
 
-.icon-button:active {
+.icon-button:active:not(:disabled) {
   background-color: var(--vscode-toolbar-activeBackground, rgba(90, 93, 94, 0.51));
+}
+
+.icon-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .icon-button:focus {

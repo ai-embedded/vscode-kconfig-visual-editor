@@ -1,0 +1,21 @@
+
+mainmenu "option env semantics"
+
+config ENV_BEFORE_DEFAULT
+    string "env before default"
+    option env="KCONFIG_E2E_ENV_ONE"
+    default "fallback-one"
+
+config ENV_AFTER_DEFAULT
+    string "env after default"
+    default "fallback-two"
+    option env="KCONFIG_E2E_ENV_TWO"
+
+config ENV_UNSET
+    string "env not in environment"
+    option env="KCONFIG_E2E_ENV_MISSING"
+    default "fallback-three"
+
+config NO_ENV
+    string "no option env at all"
+    default "plain"

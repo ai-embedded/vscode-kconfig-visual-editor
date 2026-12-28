@@ -13,16 +13,39 @@
 -->
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, provide, ref, shallowRef, watch } from "vue";
 import { useMenuconfigStore } from "../../store";
-import { Menu, menuType } from "../../../../menuconfig/Menu";
 import VirtualConfigRow from "./components/VirtualConfigRow.vue";
 import SearchBar from "./components/SearchBar.vue";
 import SettingsTree from "./components/SettingsTree.vue";
-import ConfirmDialog from "./components/ConfirmDialog.vue";
-import { t } from "../../i18n";
+import ConfirmDialog from "../shared/ConfirmDialog.vue";
+import { t, describeInitFailure } from "../../i18n";
+import {
+  buildFlatItems,
+  computeEndIndex,
+  computeHeightMeta,
+  computeStartIndex,
+  expandMenuPath,
+  expandMenuPathByParent,
+  resolveVisibleTopIndex,
+  ROW_RESIZE_OBSERVER_KEY,
+  FlatMenuItem
+} from "./menuconfigLogic";
+
+import { isSearchActive } from "../shared/searchKeyword";
+import { Menu, menuType } from "../../../../menuconfig/Menu";
 
 const store = useMenuconfigStore();
+const storeWithPerf = store as typeof store & {
+  treeVersion?: number;
+  getMenuPathIds?: (targetId: string) => string[] | null;
+  getParentMenu?: (id: string) => Menu | undefined;
+};
+const treeVersion = computed(() => storeWithPerf.treeVersion ?? 0);
+
+const failureText = computed(() =>
+  describeInitFailure(store.initialLoadFailure.reason, store.initialLoadFailure.detail)
+);
 
 const isDragging = ref(false);
 const treeWidth = ref(300);
@@ -39,127 +62,9 @@ const defaultRowHeight = 48;
 const overscanPx = 200;
 const overscanCount = 10;
 
-interface FlatMenuItem {
-  id: string;
-  config: Menu;
-  depth: number;
-}
-
-function isMainMenu(menu: Menu): boolean {
-  if (menu.isMainMenu === true) {
-    return true;
-  }
-  const id = menu.id || "";
-  if (typeof id === "string" && id.startsWith("mainmenu-")) {
-    return true;
-  }
-  return menu.name === "__MAINMENU__";
-}
-
 const flatItems = computed<FlatMenuItem[]>(() => {
-  const result: FlatMenuItem[] = [];
-  const searchTermRaw = store.searchString ?? "";
-  const searchTerm = searchTermRaw.trim().toLowerCase();
-  const searchActive = searchTerm.length > 0;
-
-  const matchesSearch = (menu: Menu) => {
-    if (!searchActive) {
-      return true;
-    }
-    const name = menu.name ? menu.name.toLowerCase() : "";
-    const title = menu.title ? menu.title.toLowerCase() : "";
-    return name.includes(searchTerm) || title.includes(searchTerm);
-  };
-
-  const traverseMenu = (menu: Menu, depth: number): { hasMatch: boolean; items: FlatMenuItem[] } => {
-    const isImplicitContainer =
-      menu.isImplicitContainer === true &&
-      (menu as any).isContainerVisible === true &&
-      menu.isVisible === false;
-
-    // mainmenu 需要单独识别，用于强制渲染与缩进
-    const isRootMainMenu = isMainMenu(menu) && depth === 0;
-
-    const matchesNode = matchesSearch(menu);
-    const childDepth = (menu.shouldIndentChildren || isRootMainMenu) ? depth + 1 : depth;
-
-    const childResults: { hasMatch: boolean; items: FlatMenuItem[] }[] = [];
-    let childHasMatch = false;
-
-    if (menu.children && menu.children.length > 0) {
-      for (const child of menu.children) {
-        const childResult = traverseMenu(child, isImplicitContainer ? depth : childDepth);
-        childResults.push(childResult);
-        if (childResult.hasMatch) {
-          childHasMatch = true;
-        }
-      }
-    }
-
-    // 与 Kconfiglib 行为一致：只要未被显式隐藏（!== false）即可视为可见
-    const isVisible = menu.isVisible !== false;
-    const isContainerVisible = (menu as any).isContainerVisible === true;
-
-    // mainmenu 始终渲染并展开（与之前行为保持一致）
-    let shouldRender = isRootMainMenu || (!isImplicitContainer && (isVisible || isContainerVisible));
-    if (searchActive) {
-      shouldRender = isRootMainMenu || (!isImplicitContainer && (matchesNode || childHasMatch));
-    }
-
-    const items: FlatMenuItem[] = [];
-    if (shouldRender) {
-      items.push({
-        id: menu.id,
-        config: menu,
-        depth
-      });
-    }
-
-    const expandChildren = (() => {
-      // choice 下的子项只应在下拉列表中出现，不参与平铺渲染
-      if (menu.type === menuType.choice) {
-        return false;
-      }
-      if (isImplicitContainer || isRootMainMenu) {
-        return true;
-      }
-      if (!menu.children || menu.children.length === 0) {
-        return false;
-      }
-      if (searchActive) {
-        return matchesNode || childHasMatch;
-      }
-      if (menu.type === menuType.menu || menu.isMenuconfig) {
-        return !menu.isCollapsed;
-      }
-      return true;
-    })();
-
-    if (menu.children && menu.children.length > 0) {
-      if (isImplicitContainer || expandChildren) {
-        for (const childResult of childResults) {
-          if (childResult.items.length > 0) {
-            items.push(...childResult.items);
-          }
-        }
-      }
-    }
-
-    const hasMatch = shouldRender || childHasMatch || (searchActive && matchesNode);
-    return { hasMatch, items };
-  };
-
-  const traverseList = (menus: Menu[], depth: number) => {
-    for (const menu of menus) {
-      const resultData = traverseMenu(menu, depth);
-      if (resultData.items.length > 0) {
-        result.push(...resultData.items);
-      }
-    }
-  };
-
-  traverseList(store.items, 0);
-  return result;
+  void storeWithPerf.treeVersion;
+  return buildFlatItems(store.items, store.searchString);
 });
 
 const flatIndexMap = computed(() => {
@@ -172,7 +77,7 @@ const flatIndexMap = computed(() => {
   return map;
 });
 
-const itemHeights = ref(new Map<string, number>());
+const itemHeights = shallowRef(new Map<string, number>());
 const pendingHeightUpdates = new Map<string, number>();
 let heightFlushRaf = 0;
 
@@ -217,62 +122,60 @@ function handleHeightChange(id: string, height: number) {
   scheduleHeightFlush();
 }
 
-const heightMeta = computed(() => {
-  const offsets: number[] = [];
-  let total = 0;
-  const heights = itemHeights.value;
-  for (const item of flatItems.value) {
-    offsets.push(total);
-    const measured = heights.get(item.id) ?? defaultRowHeight;
-    total += measured;
-  }
-  return { offsets, totalHeight: total };
-});
+const rowElementIds = new WeakMap<Element, string>();
+let sharedRowResizeObserver: ResizeObserver | null = null;
 
-function findIndexByOffset(target: number, offsets: number[]): number {
-  if (offsets.length === 0) {
-    return 0;
+function getSharedRowResizeObserver(): ResizeObserver | null {
+  if (sharedRowResizeObserver) {
+    return sharedRowResizeObserver;
   }
-  let low = 0;
-  let high = offsets.length - 1;
-  let ans = 0;
-  while (low <= high) {
-    const mid = Math.floor((low + high) / 2);
-    if (offsets[mid] <= target) {
-      ans = mid;
-      low = mid + 1;
-    } else {
-      high = mid - 1;
+  if (typeof ResizeObserver === "undefined") {
+    return null;
+  }
+  sharedRowResizeObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const id = rowElementIds.get(entry.target);
+      if (!id) {
+        continue;
+      }
+      const nextHeight = Math.max(1, Math.round(entry.contentRect.height));
+      handleHeightChange(id, nextHeight);
     }
-  }
-  return ans;
+  });
+  return sharedRowResizeObserver;
 }
 
-const startIndex = computed(() => {
-  const offsets = heightMeta.value.offsets;
-  if (offsets.length === 0) {
-    return 0;
-  }
-  const target = Math.max(0, scrollTop.value - overscanPx);
-  let idx = findIndexByOffset(target, offsets);
-  idx = Math.max(0, idx - overscanCount);
-  return idx;
+provide(ROW_RESIZE_OBSERVER_KEY, {
+  observe(el: Element, id: string) {
+    if (!id) {
+      return;
+    }
+    rowElementIds.set(el, id);
+    getSharedRowResizeObserver()?.observe(el);
+  },
+  unobserve(el: Element) {
+    rowElementIds.delete(el);
+    sharedRowResizeObserver?.unobserve(el);
+  },
 });
 
-const endIndex = computed(() => {
-  const offsets = heightMeta.value.offsets;
-  const totalItems = flatItems.value.length;
-  if (totalItems === 0) {
-    return 0;
-  }
-  const maxOffset = scrollTop.value + viewportHeight.value + overscanPx;
-  let idx = findIndexByOffset(maxOffset, offsets);
-  while (idx < totalItems && offsets[idx] < maxOffset) {
-    idx++;
-  }
-  idx = Math.min(totalItems, idx + overscanCount);
-  return Math.max(startIndex.value + 1, idx);
-});
+const heightMeta = computed(() => computeHeightMeta(flatItems.value, itemHeights.value, defaultRowHeight));
+
+const startIndex = computed(() =>
+  computeStartIndex(heightMeta.value.offsets, scrollTop.value, overscanPx, overscanCount)
+);
+
+const endIndex = computed(() =>
+  computeEndIndex(
+    heightMeta.value.offsets,
+    flatItems.value.length,
+    scrollTop.value,
+    viewportHeight.value,
+    overscanPx,
+    overscanCount,
+    startIndex.value
+  )
+);
 
 const visibleRows = computed(() => {
   if (flatItems.value.length === 0) {
@@ -292,41 +195,147 @@ const translateY = computed(() => {
 
 const totalHeight = computed(() => heightMeta.value.totalHeight);
 
-watch(flatItems, (newItems) => {
-  const validIds = new Set(newItems.map((item) => item.id));
-  for (const key of pendingHeightUpdates.keys()) {
-    if (!validIds.has(key)) {
-      pendingHeightUpdates.delete(key);
+watch(flatItems, () => {
+  if (pendingHeightUpdates.size === 0 && itemHeights.value.size === 0) {
+    return;
+  }
+  const validIndexMap = flatIndexMap.value;
+  if (pendingHeightUpdates.size > 0) {
+    for (const key of pendingHeightUpdates.keys()) {
+      if (!validIndexMap.has(key)) {
+        pendingHeightUpdates.delete(key);
+      }
     }
+  }
+  if (itemHeights.value.size === 0) {
+    return;
+  }
+  let hasStaleKey = false;
+  for (const id of itemHeights.value.keys()) {
+    if (!validIndexMap.has(id)) {
+      hasStaleKey = true;
+      break;
+    }
+  }
+  if (!hasStaleKey) {
+    return;
   }
   const nextMap = new Map<string, number>();
   itemHeights.value.forEach((height, id) => {
-    if (validIds.has(id)) {
+    if (validIndexMap.has(id)) {
       nextMap.set(id, height);
     }
   });
   itemHeights.value = nextMap;
 });
 
+watch(
+  () => store.searchString,
+  async (nextSearch) => {
+    if (!isSearchActive(nextSearch)) {
+      return;
+    }
+
+    await nextTick();
+
+    const first = flatItems.value.find(
+      (item) =>
+        item.config.type !== menuType.menu &&
+        item.config.isImplicitContainer !== true &&
+        item.config.isMainMenu !== true
+    );
+    const container = scrollContainer.value;
+    if (!first || !container) {
+      return;
+    }
+    const index = flatIndexMap.value.get(first.id);
+    if (index === undefined) {
+      return;
+    }
+    const targetOffset = heightMeta.value.offsets[index] ?? 0;
+    clearProgrammaticScroll();
+    isProgrammaticScroll.value = true;
+    programmaticScrollTarget = targetOffset;
+    programmaticScrollResetTimer = window.setTimeout(() => {
+      clearProgrammaticScroll();
+    }, 1000);
+    container.scrollTop = targetOffset;
+  }
+);
+
 const isProgrammaticScroll = ref(false);
 
-function handleScroll(event: Event) {
-  const target = event.target as HTMLElement;
-  scrollTop.value = target.scrollTop;
-  if (isProgrammaticScroll.value) {
-    isProgrammaticScroll.value = false;
-    return;
+let programmaticScrollTarget: number | null = null;
+let programmaticScrollResetTimer = 0;
+
+function clearProgrammaticScroll(): void {
+  isProgrammaticScroll.value = false;
+  programmaticScrollTarget = null;
+  if (programmaticScrollResetTimer !== 0) {
+    window.clearTimeout(programmaticScrollResetTimer);
+    programmaticScrollResetTimer = 0;
   }
-  const current = flatItems.value[startIndex.value];
+}
+
+let selectionSyncRaf = 0;
+let pendingSelectionScrollTop = 0;
+
+function flushSelectionSync() {
+  selectionSyncRaf = 0;
+
+  const topIndex = resolveVisibleTopIndex(heightMeta.value.offsets, pendingSelectionScrollTop);
+  const current = flatItems.value[topIndex];
   if (current && store.selectedMenu !== current.id) {
     store.selectedMenu = current.id;
   }
 }
 
-function handleMenuSelect(value: string) {
+function scheduleSelectionSync(nextScrollTop: number) {
+  pendingSelectionScrollTop = nextScrollTop;
+  if (selectionSyncRaf !== 0) {
+    return;
+  }
+  selectionSyncRaf = window.requestAnimationFrame(() => {
+    flushSelectionSync();
+  });
+}
+
+function handleScroll(event: Event) {
+  const target = event.target as HTMLElement;
+  scrollTop.value = target.scrollTop;
+  if (isProgrammaticScroll.value) {
+
+    if (programmaticScrollTarget !== null && Math.abs(target.scrollTop - programmaticScrollTarget) <= 1) {
+      clearProgrammaticScroll();
+    }
+    return;
+  }
+
+  scheduleSelectionSync(scrollTop.value);
+}
+
+async function handleMenuSelect(value: string) {
   if (!value) {
     return;
   }
+
+  const indexedPath =
+    typeof storeWithPerf.getMenuPathIds === "function"
+      ? storeWithPerf.getMenuPathIds(value)
+      : null;
+  if (indexedPath !== null && typeof storeWithPerf.getParentMenu === "function") {
+    expandMenuPathByParent(value, storeWithPerf.getParentMenu, (ancestor) => {
+      if (ancestor.id) {
+        store.setMenuCollapseById(ancestor.id, false);
+      } else {
+        ancestor.isCollapsed = false;
+      }
+    });
+  } else {
+    expandMenuPath(store.items, value);
+  }
+
+  await nextTick();
 
   const targetIndex = flatIndexMap.value.get(value);
   if (targetIndex === undefined) {
@@ -337,7 +346,13 @@ function handleMenuSelect(value: string) {
   const targetOffset = offsets[targetIndex] ?? 0;
 
   if (scrollContainer.value) {
+    clearProgrammaticScroll();
     isProgrammaticScroll.value = true;
+    programmaticScrollTarget = targetOffset;
+
+    programmaticScrollResetTimer = window.setTimeout(() => {
+      clearProgrammaticScroll();
+    }, 1000);
     scrollContainer.value.scrollTo({
       top: targetOffset,
       behavior: "smooth"
@@ -345,27 +360,6 @@ function handleMenuSelect(value: string) {
   }
 
   store.selectedMenu = value;
-  expandMenuPath(store.items, value);
-}
-
-function expandMenuPath(items: Menu[], targetId: string, path: Menu[] = []): boolean {
-  for (const item of items) {
-    if (item.id === targetId) {
-      path.forEach((menu) => {
-        if (menu.type === "menu" || menu.isMenuconfig) {
-          menu.isCollapsed = false;
-        }
-      });
-      return true;
-    }
-    if (item.children && item.children.length > 0) {
-      const newPath = [...path, item];
-      if (expandMenuPath(item.children, targetId, newPath)) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 function updateViewportHeight() {
@@ -433,7 +427,7 @@ function handleMouseUp() {
 }
 
 onMounted(() => {
-  nextTick(() => {
+  void nextTick(() => {
     updateViewportHeight();
     if (scrollContainer.value) {
       const observer = new ResizeObserver((entries) => {
@@ -452,6 +446,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  clearProgrammaticScroll();
   if (heightFlushRaf !== 0) {
     window.cancelAnimationFrame(heightFlushRaf);
     heightFlushRaf = 0;
@@ -460,11 +455,20 @@ onUnmounted(() => {
     window.cancelAnimationFrame(viewportHeightRaf);
     viewportHeightRaf = 0;
   }
+
+  if (selectionSyncRaf !== 0) {
+    window.cancelAnimationFrame(selectionSyncRaf);
+    selectionSyncRaf = 0;
+  }
   if (resizeObserver.value && scrollContainer.value) {
     resizeObserver.value.unobserve(scrollContainer.value);
   }
   if (resizeObserver.value) {
     resizeObserver.value.disconnect();
+  }
+  if (sharedRowResizeObserver) {
+    sharedRowResizeObserver.disconnect();
+    sharedRowResizeObserver = null;
   }
   window.removeEventListener("resize", updateViewportHeight);
   window.removeEventListener("mousemove", handleMouseMove);
@@ -474,8 +478,27 @@ onUnmounted(() => {
 
 <template>
   <div class="app-container">
-    <SearchBar />
-    <div id="main" class="grid-container">
+
+    <div
+      v-if="store.initialLoadDone"
+      data-testid="kconfig-ready"
+      style="display: none"
+    ></div>
+
+    <div
+      v-if="store.initialChunksIncomplete && !store.initialLoadFailed"
+      class="chunks-warning"
+      data-testid="initial-chunks-warning"
+      role="status"
+    >
+      {{ t('init.chunksIncomplete') }}
+    </div>
+    <SearchBar v-if="!store.initialLoadFailed" />
+    <div
+      v-if="!store.initialLoadFailed"
+      id="main"
+      class="grid-container"
+    >
       <div
         class="sidenav"
         :style="{ width: treeWidth + 'px', minWidth: treeWidth + 'px', maxWidth: treeWidth + 'px' }"
@@ -501,12 +524,18 @@ onUnmounted(() => {
               :key="item.id"
               :config="item.config"
               :depth="item.depth"
+              :has-visible-children="item.hasVisibleChildren"
               :measure-enabled="!store.initialLoadInProgress"
               :on-height-change="handleHeightChange"
+              :tree-version="treeVersion"
             />
           </div>
         </div>
       </div>
+    </div>
+    <div v-else class="init-failure" role="alert">
+      <h2>{{ t('init.failed.title') }}</h2>
+      <p>{{ failureText }}</p>
     </div>
 
     <ConfirmDialog
@@ -549,6 +578,14 @@ onUnmounted(() => {
   position: relative;
   overflow: hidden;
   width: 100%;
+}
+
+.chunks-warning {
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--vscode-editorWarning-foreground, #cca700);
+  background-color: var(--vscode-editorWarning-background, rgba(204, 167, 0, 0.12));
+  border-bottom: 1px solid var(--vscode-editorWarning-foreground, rgba(204, 167, 0, 0.4));
 }
 
 .resize-handle {
@@ -635,8 +672,7 @@ ul > li {
   list-style-type: none;
 }
 
-.help-section span,
-.menu-help-section span {
+.help-section span {
   color: rgb(231, 76, 60);
   border-style: solid;
   border-color: var(--vscode-settings-textInputForeground);
@@ -647,5 +683,25 @@ ul > li {
 
 .content ul li {
   list-style-type: disc;
+}
+
+.init-failure {
+  margin: 2.5rem auto;
+  max-width: 560px;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100);
+  background-color: var(--vscode-inputValidation-errorBackground, rgba(190, 17, 0, 0.1));
+
+  h2 {
+    margin: 0 0 0.5rem;
+    font-size: 14px;
+    color: var(--vscode-errorForeground, #f48771);
+  }
+
+  p {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
 }
 </style>

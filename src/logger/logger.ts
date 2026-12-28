@@ -12,12 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Try to import vscode, but make it optional for testing
-let vscode: any;
+interface OutputChannelLike {
+    appendLine(value: string): void;
+    show(): void;
+    dispose(): void;
+}
+
+interface DisposableLike {
+    dispose?(): void;
+}
+
+interface ConfigurationChangeEventLike {
+    affectsConfiguration(section: string): boolean;
+}
+
+interface WorkspaceConfigurationLike {
+    get<T>(section: string, defaultValue: T): T;
+}
+
+interface VscodeLike {
+    window?: {
+        createOutputChannel?(name: string): OutputChannelLike;
+    };
+    workspace?: {
+        getConfiguration?(section?: string): WorkspaceConfigurationLike;
+        onDidChangeConfiguration?(
+            listener: (e: ConfigurationChangeEventLike) => void
+        ): DisposableLike | undefined;
+    };
+}
+
+let vscode: VscodeLike | null;
 try {
-    vscode = require("vscode");
-} catch (e) {
-    // Running outside of VSCode environment (e.g., in tests)
+
+    vscode = require("vscode") as VscodeLike;
+} catch {
+
     vscode = null;
 }
 
@@ -33,122 +63,78 @@ export class Logger {
         return message;
     }
 
-    private static outputChannel: any | null = null;
-    private static readonly CONFIG_CACHE_TTL_MS = 1000;
-    private static logConfigCache: { value: any; timestamp: number } | null = null;
-    private static debugConfigCache: { value: any; timestamp: number } | null = null;
-    
-    private static getOutputChannel(): any {
-        if (!Logger.outputChannel && vscode) {
+    private static outputChannel: OutputChannelLike | null = null;
+    private static cachedEnabled: boolean | null = null;
+    private static configListener: DisposableLike | null = null;
+
+    private static disposed = false;
+
+    private static getOutputChannel(): OutputChannelLike | null {
+        if (Logger.disposed) {
+            return null;
+        }
+        if (!Logger.outputChannel && vscode?.window && typeof vscode.window.createOutputChannel === "function") {
             Logger.outputChannel = vscode.window.createOutputChannel("Kconfig");
         }
         return Logger.outputChannel;
     }
-    
-    /**
-     * 获取日志配置
-     */
-    private static getLogConfig(): any {
-        const now = Date.now();
-        if (Logger.logConfigCache && (now - Logger.logConfigCache.timestamp) < Logger.CONFIG_CACHE_TTL_MS) {
-            return Logger.logConfigCache.value;
-        }
 
-        let configValue: any;
-        if (!vscode) {
-            configValue = {
-                enabled: false,
-                levels: {
-                    info: false,
-                    warn: false,
-                    error: false,
-                    debug: false
-                }
-            };
-        } else {
-            const logConfig = vscode.workspace.getConfiguration('kconfig.log');
-            configValue = {
-                enabled: logConfig.get('enabled', false),
-                levels: {
-                    info: logConfig.get('level.info', false),
-                    warn: logConfig.get('level.warn', false),
-                    error: logConfig.get('level.error', false),
-                    debug: logConfig.get('level.debug', false)
-                }
-            };
+    private static disposeConfigListener(): void {
+        if (Logger.configListener) {
+            if (typeof Logger.configListener.dispose === "function") {
+                Logger.configListener.dispose();
+            }
+            Logger.configListener = null;
         }
-
-        Logger.logConfigCache = { value: configValue, timestamp: now };
-        return configValue;
     }
-    
-    /**
-     * 获取调试配置
-     */
-    private static getDebugConfig(): any {
-        const now = Date.now();
-        if (Logger.debugConfigCache && (now - Logger.debugConfigCache.timestamp) < Logger.CONFIG_CACHE_TTL_MS) {
-            return Logger.debugConfigCache.value;
-        }
 
-        let configValue: any;
-        if (!vscode) {
-            configValue = {
-                enabled: false,
-                parser: false,
-                visibility: false,
-                menu: false,
-                select: false,
-                source: false
-            };
-        } else {
-            const config = vscode.workspace.getConfiguration('kconfig.debug');
-            configValue = {
-                enabled: config.get('enabled', false),
-                parser: config.get('parser', false),
-                visibility: config.get('visibility', false),
-                menu: config.get('menu', false),
-                select: config.get('select', false),
-                source: config.get('source', false)
-            };
-        }
-
-        Logger.debugConfigCache = { value: configValue, timestamp: now };
-        return configValue;
-    }
-    
-    /**
-     * 通用调试日志方法
-     */
-    private static debugLog(category: string, message: string | (() => string), categoryEnabled: boolean): void {
-        const debugConfig = Logger.getDebugConfig();
-        
-        // 总开关未开启时直接返回
-        if (!debugConfig.enabled) {
+    private static ensureConfigListener(): void {
+        if (Logger.disposed || Logger.configListener) {
             return;
         }
-        
-        // 分类开关未开启时直接返回
-        if (!categoryEnabled) {
-            return;
+        if (vscode?.workspace && typeof vscode.workspace.onDidChangeConfiguration === "function") {
+            const listener = vscode.workspace.onDidChangeConfiguration((event) => {
+                if (event.affectsConfiguration("kconfig.logging.enabled")) {
+                    Logger.cachedEnabled = null;
+                }
+            });
+            Logger.configListener = listener ?? null;
         }
-        
-        const timestamp = new Date().toISOString();
-        const resolvedMessage = Logger.resolveMessage(message);
-        const logMessage = `[${timestamp}] [DEBUG:${category}] ${resolvedMessage}`;
-        const channel = Logger.getOutputChannel();
-        if (channel) {
-            channel.appendLine(logMessage);
-        }
-        // console.debug(logMessage);
     }
-    
+
+    public static isEnabled(): boolean {
+        if (Logger.cachedEnabled !== null) {
+            return Logger.cachedEnabled;
+        }
+
+        if (!vscode?.workspace || typeof vscode.workspace.getConfiguration !== "function") {
+            Logger.cachedEnabled = false;
+            return false;
+        }
+
+        Logger.ensureConfigListener();
+        const enabled = vscode.workspace.getConfiguration("kconfig").get<boolean>("logging.enabled", false) === true;
+        Logger.cachedEnabled = enabled;
+        return enabled;
+    }
+
+    public static isWarnEnabled(): boolean {
+        return Logger.isEnabled();
+    }
+
+    public static isInfoEnabled(): boolean {
+        return Logger.isEnabled();
+    }
+
+    public static isDebugEnabled(): boolean {
+        return Logger.isEnabled();
+    }
+
     public static info(message: string | (() => string)): void {
-        const logConfig = Logger.getLogConfig();
-        if (!logConfig.enabled || !logConfig.levels.info) {
+        if (!Logger.isEnabled()) {
             return;
         }
-        
+
         const timestamp = new Date().toISOString();
         const resolvedMessage = Logger.resolveMessage(message);
         const logMessage = `[${timestamp}] [INFO] ${resolvedMessage}`;
@@ -156,15 +142,13 @@ export class Logger {
         if (channel) {
             channel.appendLine(logMessage);
         }
-////console.log(logMessage);
     }
-    
+
     public static warn(message: string | (() => string)): void {
-        const logConfig = Logger.getLogConfig();
-        if (!logConfig.enabled || !logConfig.levels.warn) {
+        if (!Logger.isEnabled()) {
             return;
         }
-        
+
         const timestamp = new Date().toISOString();
         const resolvedMessage = Logger.resolveMessage(message);
         const logMessage = `[${timestamp}] [WARN] ${resolvedMessage}`;
@@ -172,39 +156,35 @@ export class Logger {
         if (channel) {
             channel.appendLine(logMessage);
         }
-        // console.warn(logMessage);
     }
-    
+
     public static error(message: string, error?: Error, context?: string): void {
-        // Error logs are treated as important and are always emitted.
+
         const timestamp = new Date().toISOString();
         let errorMessage = `[${timestamp}] [ERROR] ${message}`;
-        
+
         if (context) {
             errorMessage += ` (Context: ${context})`;
         }
-        
+
         const channel = Logger.getOutputChannel();
         if (channel) {
             channel.appendLine(errorMessage);
         }
-        // console.error(errorMessage);
-        
+
         if (error) {
             const stackTrace = `[${timestamp}] [ERROR] Stack trace: ${error.stack || error.message}`;
             if (channel) {
                 channel.appendLine(stackTrace);
             }
-            // console.error(stackTrace);
         }
     }
-    
+
     public static debug(message: string | (() => string)): void {
-        const logConfig = Logger.getLogConfig();
-        if (!logConfig.enabled || !logConfig.levels.debug) {
+        if (!Logger.isEnabled()) {
             return;
         }
-        
+
         const timestamp = new Date().toISOString();
         const resolvedMessage = Logger.resolveMessage(message);
         const logMessage = `[${timestamp}] [DEBUG] ${resolvedMessage}`;
@@ -212,57 +192,6 @@ export class Logger {
         if (channel) {
             channel.appendLine(logMessage);
         }
-        // console.debug(logMessage);
-    }
-    
-    /**
-     * 解析器调试日志 (CONFIG_PARSER, IF_PARSER)
-     */
-    public static debugParser(message: string | (() => string)): void {
-        const debugConfig = Logger.getDebugConfig();
-        Logger.debugLog('PARSER', message, debugConfig.parser);
-    }
-    
-    /**
-     * 可见性调试日志 (VISIBILITY_DEBUG)
-     */
-    public static debugVisibility(message: string | (() => string)): void {
-        const debugConfig = Logger.getDebugConfig();
-        Logger.debugLog('VISIBILITY', message, debugConfig.visibility);
-    }
-    
-    /**
-     * 菜单渲染调试日志 (MENU_RENDER_DEBUG, INDENT_DEBUG)
-     */
-    public static debugMenu(message: string | (() => string)): void {
-        const debugConfig = Logger.getDebugConfig();
-        Logger.debugLog('MENU', message, debugConfig.menu);
-    }
-    
-    /**
-     * select语句调试日志 (SELECT_INIT)
-     */
-    public static debugSelect(message: string | (() => string)): void {
-        const debugConfig = Logger.getDebugConfig();
-        Logger.debugLog('SELECT', message, debugConfig.select);
-    }
-    
-    /**
-     * 源文件处理调试日志 (SOURCE_DEBUG)
-     */
-    public static debugSource(message: string | (() => string)): void {
-        const debugConfig = Logger.getDebugConfig();
-        Logger.debugLog('SOURCE', message, debugConfig.source);
-    }
-
-    /**
-     * 配置写入调试日志 (WRITER_DEBUG)
-     */
-    public static debugWriter(message: string | (() => string)): void {
-        const debugConfig = Logger.getDebugConfig();
-        // For now, use the debug config enabled flag
-        // In the future, we could add a separate writer debug flag
-        Logger.debugLog('WRITER', message, debugConfig.enabled);
     }
 
     public static show(): void {
@@ -271,13 +200,21 @@ export class Logger {
             channel.show();
         }
     }
-    
+
     public static dispose(): void {
         if (Logger.outputChannel) {
             Logger.outputChannel.dispose();
             Logger.outputChannel = null;
         }
-        Logger.logConfigCache = null;
-        Logger.debugConfigCache = null;
+        Logger.disposeConfigListener();
+        Logger.cachedEnabled = null;
+
+        Logger.disposed = true;
+    }
+
+    public static reset(): void {
+        Logger.disposeConfigListener();
+        Logger.cachedEnabled = null;
+        Logger.disposed = false;
     }
 }

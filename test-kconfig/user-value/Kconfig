@@ -1,0 +1,55 @@
+mainmenu "User value semantics"
+
+config UV_IMPLY_SRC
+	bool "imply source"
+	default y
+	imply UV_IMPLIED_OFF
+
+config UV_IMPLIED_OFF
+	bool "implied target disabled in .config"
+
+config UV_IMPLY_SRC2
+	bool "second imply source"
+	default y
+	imply UV_IMPLIED_UNTOUCHED
+
+config UV_IMPLIED_UNTOUCHED
+	bool "implied target absent from .config"
+
+config UV_DEFAULT_ON
+	bool "default y, disabled in .config"
+	default y
+
+config UV_DEFAULT_OFF
+	bool "default n, enabled in .config"
+	default n
+
+config UV_INT
+	int "int with a default"
+	default 42
+
+config UV_UNTOUCHED_INT
+	int "int absent from .config"
+	default 99
+
+config UV_UNTOUCHED_BOOL
+	bool "bool absent from .config"
+	default y
+
+config UV_SELECT_SRC
+	bool "select source"
+	default y
+	select UV_SELECTED_OFF
+
+config UV_SELECTED_OFF
+	bool "select target disabled in .config"
+	default n
+
+config UV_GATE
+	bool "conditional-default gate"
+	default n
+
+config UV_COND_DEFAULT
+	bool "conditional default, disabled in .config"
+	default y if UV_GATE
+	default n

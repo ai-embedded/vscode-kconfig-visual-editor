@@ -1,0 +1,53 @@
+mainmenu "Config Value Round Trip"
+
+config STR_QUOTE
+    string "String containing a double quote"
+    default "a\"b"
+
+config STR_BACKSLASH
+    string "String containing a backslash"
+    default "a\\b"
+
+config STR_PATH
+    string "Windows style path"
+    default "path\\to\\file"
+
+config STR_CMDLINE
+    string "Kernel command line"
+    default "root=/dev/sda1 ro"
+
+config STR_EMPTY
+    string "Empty string"
+    default ""
+
+config STR_PLAIN
+    string "Plain string without escapes"
+    default "plain"
+
+config HEX_RANGED
+    hex "Hex value with hex range"
+    range 0x10 0xFF
+    default 0x20
+
+config INT_RANGED
+    int "Int value with decimal range"
+    range 16 4096
+    default 100
+
+config INT_NEG_RANGED
+    int "Int value with a negative lower bound"
+    range -1 39
+    default 0
+
+config HEX_SYM_RANGED
+    hex "Hex value with symbolic range bounds"
+    range HEX_RANGE_MIN HEX_RANGE_MAX
+    default 0x40
+
+config HEX_RANGE_MIN
+    hex
+    default 0x10
+
+config HEX_RANGE_MAX
+    hex
+    default 0xFF

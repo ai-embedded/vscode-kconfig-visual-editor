@@ -1,5 +1,3 @@
-# Main Kconfig file - source series keyword test
-# Tests VSCode Kconfig extension support for source, rsource, osource, orsource
 
 mainmenu "Source Series Keyword Test"
 
@@ -10,7 +8,6 @@ menu "Source Functionality Test"
         help
           Tests basic source functionality for including other Kconfig files.
 
-# Test source: absolute path or relative to project root
 source "sub/basic.kconfig"
 
     config TEST_RSOURCE_BASIC
@@ -18,7 +15,6 @@ source "sub/basic.kconfig"
         help
           Tests rsource functionality, path resolution relative to current file directory.
 
-# Test rsource: relative to current file directory
 rsource "sub/relative.kconfig"
 
     config TEST_OSOURCE_BASIC
@@ -26,7 +22,6 @@ rsource "sub/relative.kconfig"
         help
           Tests osource functionality, optional source (no error when file doesn't exist).
 
-# Test osource: optional source, no error when file doesn't exist
 osource "sub/optional-missing.kconfig"
 osource "sub/optional-exists.kconfig"
 
@@ -35,7 +30,6 @@ osource "sub/optional-exists.kconfig"
         help
           Tests orsource functionality, optional relative path source.
 
-# Test orsource: optional relative path source
 orsource "sub/optional-relative-missing.kconfig"
 orsource "sub/optional-relative-exists.kconfig"
 
@@ -48,13 +42,10 @@ menu "Glob Pattern Test"
         help
           Tests source series keywords support for glob wildcard patterns.
 
-# Test glob pattern matching
 source "patterns/*.kconfig"
 
-# Optional glob pattern
 osource "patterns/opt_*.kconfig"
 
-# Relative path glob pattern
 rsource "patterns/rel_*.kconfig"
 
 endmenu
@@ -66,12 +57,10 @@ menu "Nested Source Test"
         help
           Tests nested source file inclusion.
 
-# Nested test
 source "nested/level1.kconfig"
 
 endmenu
 
-# Test using source in if block
 if TEST_SOURCE_BASIC
 
 menu "Conditional Source Test"
@@ -81,7 +70,6 @@ menu "Conditional Source Test"
         help
           Tests using source series keywords in conditional blocks.
 
-# source in if block
 rsource "sub/conditional.kconfig"
 
 endmenu

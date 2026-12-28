@@ -1,9 +1,6 @@
-# Complex nested condition test
-# Comprehensive coverage of complex syntax combinations
 
 mainmenu "Complex nested condition test"
 
-# ==================== Basic configuration ====================
 config ARCH_ARM
     bool "ARM architecture"
     default n
@@ -45,7 +42,6 @@ config MEMORY_SIZE
     hex "Memory size"
     default 0x100000
 
-# ==================== Test 1: Complex depends-on expressions ====================
 menu "Test 1: Complex depends-on expressions"
 
 config COMPLEX_DEP_1
@@ -88,7 +84,6 @@ config COMPLEX_DEP_6
 
 endmenu
 
-# ==================== Test 2: Complex nested if blocks ====================
 menu "Test 2: Complex nested if blocks"
 
 if (ARCH_ARM || ARCH_RISCV) && !ARCH_X86
@@ -119,7 +114,6 @@ endif # RISC arch
 
 endmenu
 
-# ==================== Test 3: Combining multiple conditional attributes ====================
 menu "Test 3: Combining multiple conditional attributes"
 
 config BASE_LIB_A
@@ -162,7 +156,6 @@ config MEMORY_POOL_SIZE
 
 endmenu
 
-# ==================== Test 4: Complex combination of menu and if blocks ====================
 menu "Test 4: Complex combination of menu and if blocks"
 
 menu "ARM 64-bit features"
@@ -201,7 +194,6 @@ endif
 
 endmenu
 
-# ==================== Test 5: choice and complex conditions ====================
 menu "Test 5: choice and complex conditions"
 
 choice MEMORY_ALLOCATOR
@@ -240,7 +232,6 @@ endif
 
 endmenu
 
-# ==================== Test 6: Extremely complex logical expressions ====================
 menu "Test 6: Extremely complex logical expressions"
 
 config EXTREME_COMPLEX_1
@@ -280,7 +271,6 @@ config EXTREME_COMPLEX_3
 
 endmenu
 
-# ==================== Test 7: Combined effect of multiple depends-on clauses ====================
 menu "Test 7: Multiple depends-on clauses"
 
 config MULTI_DEPENDS_TEST
@@ -298,7 +288,6 @@ config MULTI_DEPENDS_TEST
 
 endmenu
 
-# ==================== Test 8: Nested choices and conditions ====================
 menu "Test 8: Nested choices and conditions"
 
 choice PLATFORM_TYPE
@@ -345,7 +334,6 @@ endif # PLATFORM_EMBEDDED
 
 endmenu
 
-# ==================== Test 9: Real Scenario Simulation ====================
 menu "Test 9: Real scenario simulation"
 
 menuconfig ENABLE_NETWORKING

@@ -1,4 +1,4 @@
-# Complex multi-level Kconfig test file
+
 mainmenu "Complex Test Configuration"
 
 menu "Level 1 - Main Settings"

@@ -1,0 +1,13 @@
+# test-kconfig 夹具树里的 `build/` 是 e2e 必需输入，已入库：
+#
+#   - esp-idf-app/build/：config.env + kconfigs.in + kconfigs_projbuild.in
+#     （e1 / e3 / e4 的 SDK 判型与组件入口清单）
+#   - zephyr-app/build/：build.ninja + CMakeCache.txt + build/Kconfig/*
+#     （e2 / e5 的 HWM_SCHEME 等 env 与 board/soc/arch 入口）
+#
+# 这些文件由 `scripts/gen-sdk-e2e-fixtures.cjs` 从真实 SDK 工程复制/裁剪生成，
+# 内容是「按本机 SDK 版本生成」的状态，含本机绝对路径；对外发布时
+# `scripts/release/make-release-branch.mjs` 的 EXCLUDE_PATHS 会把
+# test-kconfig/{esp-idf-app,rtthread-app,zephyr-app} 整目录排除。
+#
+# 根 `.gitignore` 的 `/build/` 只忽略仓库根的构建元数据，不再匹配本目录。

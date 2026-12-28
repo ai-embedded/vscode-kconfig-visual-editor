@@ -1,0 +1,29 @@
+
+export const KCONFIG_SYMBOL_FIRST_CHAR_SRC = 'A-Za-z_';
+
+export const KCONFIG_SYMBOL_EXPR_FIRST_CHAR_SRC = 'A-Za-z0-9_';
+
+export const KCONFIG_SYMBOL_CHARS_SRC = 'A-Za-z0-9_/.-';
+
+export const KCONFIG_SYMBOL_CHARS = new RegExp(`[${KCONFIG_SYMBOL_CHARS_SRC}]`);
+
+export const KCONFIG_SYMBOL_WORD_CHARS_SRC = 'A-Za-z0-9_';
+
+export const KCONFIG_VARIABLE_NAME_SRC = 'A-Za-z0-9_-';
+
+export const KCONFIG_VARIABLE_FIRST_CHAR_SRC = 'A-Za-z0-9_';
+
+export const KCONFIG_SYMBOL_NAME_GLOBAL_RE = new RegExp(
+    `[${KCONFIG_SYMBOL_EXPR_FIRST_CHAR_SRC}][${KCONFIG_SYMBOL_CHARS_SRC}]*`,
+    'g'
+);
+
+export const KCONFIG_SYMBOL_START_RE = new RegExp(`^[${KCONFIG_SYMBOL_CHARS_SRC}]+`);
+
+export const KCONFIG_SYMBOL_FULL_RE = new RegExp(
+    `^[${KCONFIG_SYMBOL_EXPR_FIRST_CHAR_SRC}][${KCONFIG_SYMBOL_CHARS_SRC}]*$`
+);
+
+export const KCONFIG_SYMBOL_REFERENCE_RE = new RegExp(
+    `^[${KCONFIG_SYMBOL_FIRST_CHAR_SRC}][${KCONFIG_SYMBOL_WORD_CHARS_SRC}]*$`
+);

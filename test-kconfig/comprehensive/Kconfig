@@ -1,9 +1,6 @@
-# Comprehensive Test Kconfig file for the extension
+
 mainmenu "Complete Test Configuration"
 
-# ===============================================================================
-# Level 1: System Configuration
-# ===============================================================================
 menu "System Configuration"
     config SYSTEM_ENABLE
         bool "Enable System Features"
@@ -12,10 +9,9 @@ menu "System Configuration"
           Master switch to enable system-wide features.
           This controls the availability of all system configuration options.
 
-    # Level 2: Boot Configuration
     menu "Boot Configuration"
         depends on SYSTEM_ENABLE
-        
+
         config BOOT_MODE
             int "Boot Mode"
             range 0 3
@@ -49,10 +45,9 @@ menu "System Configuration"
                   Boot from USB device.
         endchoice
 
-        # Level 3: Flash Configuration
         menu "Flash Configuration"
             depends on BOOT_FROM_FLASH
-            
+
             config FLASH_SIZE
                 hex "Flash Size"
                 default 0x400000
@@ -66,7 +61,6 @@ menu "System Configuration"
                 help
                   Flash SPI frequency in MHz.
 
-            # Level 4: Flash Partitions
             menu "Flash Partitions"
                 config PARTITION_TABLE_CUSTOM
                     bool "Use Custom Partition Table"
@@ -81,7 +75,6 @@ menu "System Configuration"
                         help
                           Path to the custom partition table CSV file.
 
-                    # Level 5: Individual Partitions
                     menu "Individual Partition Settings"
                         config BOOTLOADER_SIZE
                             hex "Bootloader Partition Size"
@@ -101,10 +94,9 @@ menu "System Configuration"
                             help
                               Size of the SPIFFS file system partition.
 
-                        # Level 6: SPIFFS Configuration
                         menu "SPIFFS Advanced Settings"
                             depends on SPIFFS_SIZE > 0
-                            
+
                             config SPIFFS_PAGE_SIZE
                                 int "SPIFFS Page Size"
                                 range 256 2048
@@ -125,7 +117,6 @@ menu "System Configuration"
         endmenu
     endmenu
 
-    # Level 2: Memory Management
     menu "Memory Management"
         depends on SYSTEM_ENABLE
 
@@ -135,7 +126,6 @@ menu "System Configuration"
             help
               Size of the main heap in bytes.
 
-        # Level 3: Memory Allocation
         menu "Memory Allocation Strategy"
             choice MALLOC_IMPLEMENTATION
                 prompt "Memory Allocator"
@@ -159,7 +149,6 @@ menu "System Configuration"
                       Use a custom memory allocator.
             endchoice
 
-            # Level 4: Pooled Allocator Settings
             menu "Pooled Allocator Configuration"
                 depends on MALLOC_POOLED
 
@@ -192,9 +181,6 @@ menu "System Configuration"
     endmenu
 endmenu
 
-# ===============================================================================
-# Level 1: Network Configuration
-# ===============================================================================
 menu "Network Configuration"
     config NETWORK_ENABLE
         bool "Enable Network Stack"
@@ -202,7 +188,6 @@ menu "Network Configuration"
         help
           Enable the network protocol stack.
 
-    # Level 2: WiFi Configuration
     menu "WiFi Configuration"
         depends on NETWORK_ENABLE
 
@@ -225,7 +210,6 @@ menu "Network Configuration"
                 help
                   Default WiFi password (leave empty for open network).
 
-            # Level 3: WiFi Advanced Settings
             menu "WiFi Advanced Settings"
                 config WIFI_CHANNEL
                     int "WiFi Channel"
@@ -256,7 +240,6 @@ menu "Network Configuration"
                           Maximum modem power saving.
                 endchoice
 
-                # Level 4: Security Settings
                 menu "WiFi Security Settings"
                     choice WIFI_AUTH_MODE
                         prompt "WiFi Authentication Mode"
@@ -278,7 +261,6 @@ menu "Network Configuration"
                             bool "WPA3 PSK"
                     endchoice
 
-                    # Level 5: Enterprise Security
                     menu "Enterprise Security (WPA2/WPA3 Enterprise)"
                         depends on WIFI_AUTH_WPA2_PSK || WIFI_AUTH_WPA3_PSK
 
@@ -307,7 +289,6 @@ menu "Network Configuration"
         endif
     endmenu
 
-    # Level 2: Ethernet Configuration
     menu "Ethernet Configuration"
         depends on NETWORK_ENABLE
 
@@ -318,7 +299,7 @@ menu "Network Configuration"
               Enable Ethernet functionality.
 
         if ETHERNET_ENABLE
-            # Level 3: PHY Configuration
+
             menu "Ethernet PHY Configuration"
                 choice ETH_PHY_MODEL
                     prompt "Ethernet PHY Model"
@@ -353,7 +334,6 @@ menu "Network Configuration"
         endif
     endmenu
 
-    # Level 2: TCP/IP Configuration
     menu "TCP/IP Configuration"
         depends on NETWORK_ENABLE
 
@@ -364,7 +344,6 @@ menu "Network Configuration"
             help
               TCP/IP task stack size in bytes.
 
-        # Level 3: DHCP Configuration
         menu "DHCP Configuration"
             config DHCP_CLIENT_ENABLE
                 bool "Enable DHCP Client"
@@ -390,9 +369,6 @@ menu "Network Configuration"
     endmenu
 endmenu
 
-# ===============================================================================
-# Level 1: Security Features
-# ===============================================================================
 menu "Security Features"
     config SECURITY_ENABLE
         bool "Enable Security Features"
@@ -400,7 +376,6 @@ menu "Security Features"
         help
           Enable security-related features.
 
-    # Level 2: Encryption
     menu "Encryption Settings"
         depends on SECURITY_ENABLE
 
@@ -410,7 +385,6 @@ menu "Security Features"
             help
               Use hardware acceleration for cryptographic operations.
 
-        # Level 3: Symmetric Encryption
         menu "Symmetric Encryption"
             config AES_ENABLE
                 bool "Enable AES"
@@ -435,7 +409,6 @@ menu "Security Features"
             endif
         endmenu
 
-        # Level 3: Hash Functions
         menu "Hash Functions"
             config SHA_ENABLE
                 bool "Enable SHA"
@@ -465,7 +438,6 @@ menu "Security Features"
         endmenu
     endmenu
 
-    # Level 2: Secure Boot
     menu "Secure Boot"
         depends on SECURITY_ENABLE
 
@@ -491,9 +463,6 @@ menu "Security Features"
     endmenu
 endmenu
 
-# ===============================================================================
-# Level 1: Power Management
-# ===============================================================================
 menu "Power Management"
     config POWER_MANAGEMENT_ENABLE
         bool "Enable Power Management"
@@ -502,7 +471,7 @@ menu "Power Management"
           Enable power management features.
 
     if POWER_MANAGEMENT_ENABLE
-        # Level 2: Sleep Modes
+
         menu "Sleep Mode Configuration"
             choice POWER_MODE
                 prompt "Default Power Mode"
@@ -518,7 +487,6 @@ menu "Power Management"
                     bool "Deep Sleep Mode"
             endchoice
 
-            # Level 3: Deep Sleep Configuration
             menu "Deep Sleep Configuration"
                 depends on POWER_MODE_DEEP_SLEEP
 
@@ -529,7 +497,6 @@ menu "Power Management"
                     help
                       Delay before entering deep sleep mode.
 
-                # Level 4: Wakeup Sources
                 menu "Wakeup Sources"
                     config WAKEUP_EXT0_ENABLE
                         bool "Enable EXT0 Wakeup"

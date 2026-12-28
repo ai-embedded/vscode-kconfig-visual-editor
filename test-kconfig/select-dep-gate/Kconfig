@@ -1,0 +1,36 @@
+
+mainmenu "Select Dep Gate Test"
+
+config GATE
+    bool "Gate"
+    default n
+
+config SEL
+    bool "Selector"
+    default y
+    select TARGET
+
+config TARGET
+    bool "Target"
+    depends on GATE
+
+config OBSERVER
+    bool "Observer"
+    depends on TARGET
+
+config CH_GATE
+    bool "Choice gate"
+    default n
+
+choice CH_GROUP
+    bool "Choice group"
+    default CH_B
+
+config CH_A
+    bool "Choice A"
+
+config CH_B
+    bool "Choice B"
+    depends on CH_GATE
+
+endchoice

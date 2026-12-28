@@ -1,0 +1,25 @@
+mainmenu "Eval convergence: deep dependency chain"
+
+config L4
+	bool "level 4"
+	default y
+	depends on L3
+
+config L3
+	bool "level 3"
+	default y
+	depends on L2
+
+config L2
+	bool "level 2"
+	default y
+	depends on L1
+
+config L1
+	bool "level 1"
+	default y
+	depends on G
+
+config G
+	bool "gate"
+	default y

@@ -1,0 +1,12 @@
+
+mainmenu "Unterminated choice"
+
+config BEFORE_BROKEN_SOURCE
+	bool "before broken source"
+	default y
+
+source "broken-choice.kconfig"
+
+config AFTER_BROKEN_SOURCE
+	bool "after broken source"
+	default y

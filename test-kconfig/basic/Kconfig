@@ -1,4 +1,4 @@
-# Another test Kconfig file
+
 mainmenu "Test Configuration"
 
 config SECONDARY_FEATURE

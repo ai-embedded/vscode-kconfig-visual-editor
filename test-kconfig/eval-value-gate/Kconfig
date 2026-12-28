@@ -1,0 +1,29 @@
+mainmenu "Eval convergence: default gating by dependencies"
+
+config VG_GATE
+	bool "gate"
+	default y
+
+config VG_INT
+	int "gated int"
+	default 42
+	depends on VG_GATE
+
+config VG_HEX
+	hex "gated hex"
+	default 0x1234
+	depends on VG_GATE
+
+config VG_STRING
+	string "gated string"
+	default "hello"
+	depends on VG_GATE
+
+config VG_ZERO_INT
+	int "gated int whose default is zero"
+	default 0
+	depends on VG_GATE
+
+config VG_FREE_INT
+	int "ungated int"
+	default 7

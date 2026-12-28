@@ -1,0 +1,34 @@
+
+mainmenu "Variable assignment chain"
+
+BASE_DIR := .
+SUB_DIR := $(BASE_DIR)/sub
+
+config BASE_ITEM
+    bool "Item defined in the main file"
+    default y
+
+source "$(SUB_DIR)/Kconfig"
+
+config AFTER_SOURCE
+    bool "Item after source"
+    default y
+
+DIR_LAZY := alpha
+IMMEDIATE_NAME := $(DIR_LAZY)
+DIR_LAZY = beta
+DEFERRED_NAME = $(DIR_LAZY)
+
+config PROMPT_IMMEDIATE
+    bool "immediate $(IMMEDIATE_NAME)"
+
+config PROMPT_DEFERRED
+    bool "deferred $(DEFERRED_NAME)"
+
+config BARE_UNDEF
+    string "bare $ stays literal when the env var is undefined"
+    default "$KCONFIG_E2E_BARE_PATH/inc"
+
+config PAREN_UNDEF
+    string "paren expands to empty when the env var is undefined"
+    default "$(KCONFIG_E2E_PAREN_PATH)/inc"

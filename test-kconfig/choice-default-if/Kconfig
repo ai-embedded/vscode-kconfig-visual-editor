@@ -1,0 +1,23 @@
+
+mainmenu "Choice default with condition"
+
+config GATE
+    bool "Gate"
+    default y
+
+choice PICKER
+    prompt "Picker"
+    default PICK_B if GATE
+    default PICK_A
+
+config PICK_A
+    bool "A"
+    help
+      Selected when GATE is off (falls through to the unconditional default).
+
+config PICK_B
+    bool "B"
+    help
+      Selected when GATE is on (the condition on the first default holds).
+
+endchoice

@@ -3,7 +3,18 @@ import * as vscode from "vscode";
 
 import { Logger } from "../logger/logger";
 import { formatPkgsDirForConfig, type RtThreadPkgsDirSource } from "./pkgsDir";
-import { findRtThreadRoot, pickAutoPkgsDir, resolvePath } from "./pkgsDirResolver";
+import {
+    directoryExists,
+    findRtThreadRoot,
+    HOST_PKGS_ENV,
+    HOST_RTT_ENV,
+    isRtThreadSdkRoot,
+    pickAutoPkgsDir,
+    pickAutoRtThreadRoot,
+    resolvePath,
+    type PkgsDirHostEnv,
+    type RttRootHostEnv,
+} from "./pkgsDirResolver";
 
 export interface RtThreadEnvironmentInfo {
     pkgsDir?: string;
@@ -11,25 +22,33 @@ export interface RtThreadEnvironmentInfo {
     root?: string;
 }
 
-export function ensureRtThreadEnvironment(workspace: vscode.Uri): RtThreadEnvironmentInfo {
+export function ensureRtThreadEnvironment(
+    workspace: vscode.Uri,
+
+    hostEnv: PkgsDirHostEnv = HOST_PKGS_ENV,
+    hostRttEnv: RttRootHostEnv = HOST_RTT_ENV
+): RtThreadEnvironmentInfo {
     const workspacePath = path.resolve(workspace.fsPath);
     const configuration = vscode.workspace.getConfiguration("kconfig", workspace);
-    const configuredPkgsDir = (configuration.get<string>("rtThread.pkgsDir") || "").trim();
+    const rtThreadRoot = resolveRtThreadRoot(workspacePath, configuration, hostRttEnv);
 
-    const rtThreadRoot = findRtThreadRoot(workspacePath);
-
-    if (configuredPkgsDir) {
-        const resolved = resolvePath(configuredPkgsDir, workspacePath);
-        if (resolved) {
-            setPkgsDir(resolved, "configuration");
+    const configured = readExplicitConfiguredPkgsDir(configuration);
+    if (configured) {
+        const resolved = resolvePath(configured.value, workspacePath);
+        if (resolved && directoryExists(resolved)) {
             return { pkgsDir: resolved, source: "configuration", root: rtThreadRoot };
         }
+
+        Logger.warn(
+            `kconfig.rtThread.pkgsDir 指向的目录不存在: ${resolved ?? configured.value}` +
+                `（来源: ${configured.originLabel}），已忽略该配置并回退到自动探测；` +
+                `请修正或删除该设置项。`
+        );
     }
 
-    const envResolved = pickAutoPkgsDir(workspacePath, rtThreadRoot);
+    const envResolved = pickAutoPkgsDir(workspacePath, rtThreadRoot, hostEnv);
     if (envResolved) {
         const { path: resolved, source } = envResolved;
-        setPkgsDir(resolved, source);
         persistWorkspaceValue(configuration, resolved, source);
         return { pkgsDir: resolved, source, root: rtThreadRoot };
     }
@@ -40,13 +59,53 @@ export function ensureRtThreadEnvironment(workspace: vscode.Uri): RtThreadEnviro
     return { pkgsDir: undefined, source: "none", root: rtThreadRoot };
 }
 
-
-function setPkgsDir(value: string, source: RtThreadPkgsDirSource): void {
-    if (process.env.PKGS_DIR === value) {
-        return;
+function resolveRtThreadRoot(
+    workspacePath: string,
+    configuration: vscode.WorkspaceConfiguration,
+    hostRttEnv: RttRootHostEnv
+): string | undefined {
+    const configured = readExplicitConfiguredSetting(configuration, "rtThread.rttRoot");
+    if (configured) {
+        const resolved = resolvePath(configured.value, workspacePath);
+        if (resolved && isRtThreadSdkRoot(resolved)) {
+            return resolved;
+        }
+        Logger.warn(
+            `kconfig.rtThread.rttRoot 指向的目录不是有效的 RT-Thread 根目录: ${resolved ?? configured.value}` +
+                `（来源: ${configured.originLabel}），已忽略该配置并回退到自动探测；请修正或删除该设置项。`
+        );
     }
-    process.env.PKGS_DIR = value;
-    Logger.info(`已设置 PKGS_DIR=${value} (来源: ${source})`);
+
+    return pickAutoRtThreadRoot(workspacePath, hostRttEnv) ?? findRtThreadRoot(workspacePath);
+}
+
+function readExplicitConfiguredPkgsDir(
+    configuration: vscode.WorkspaceConfiguration
+): { value: string; originLabel: string } | undefined {
+    return readExplicitConfiguredSetting(configuration, "rtThread.pkgsDir");
+}
+
+function readExplicitConfiguredSetting(
+    configuration: vscode.WorkspaceConfiguration,
+    key: string
+): { value: string; originLabel: string } | undefined {
+    const inspected = configuration.inspect<string>(key);
+
+    const explicit = configuredOrigin(inspected?.workspaceFolderValue, "文件夹设置") ??
+        configuredOrigin(inspected?.workspaceValue, "工作区设置") ??
+        configuredOrigin(inspected?.globalValue, "用户全局设置");
+    return explicit;
+}
+
+function configuredOrigin(value: string | undefined, originLabel: string): { value: string; originLabel: string } | undefined {
+    if (value === undefined || value === null) {
+        return undefined;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return undefined;
+    }
+    return { value: trimmed, originLabel };
 }
 
 function persistWorkspaceValue(
@@ -63,10 +122,11 @@ function persistWorkspaceValue(
     );
 
     if (!hasUserValue && inspected?.defaultValue !== displayValue) {
+
         configuration
-            .update("rtThread.pkgsDir", displayValue, vscode.ConfigurationTarget.Workspace)
+            .update("rtThread.pkgsDir", displayValue, vscode.ConfigurationTarget.WorkspaceFolder)
             .then(undefined, (error: unknown) => {
-                Logger.warn(`更新工作区 PKGS_DIR 配置失败: ${String(error)}`);
+                Logger.warn(`更新工作区文件夹 PKGS_DIR 配置失败: ${String(error)}`);
             });
     }
 }

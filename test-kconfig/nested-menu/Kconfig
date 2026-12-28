@@ -1,0 +1,28 @@
+
+mainmenu "Nested Menu Visibility"
+
+config GATE
+    bool "Outer gate"
+    default n
+
+config INNER_FEATURE
+    bool "Inner feature"
+    default y
+
+menu "Outer"
+    visible if GATE
+
+    config OUTER_ITEM
+        bool "Item in outer menu"
+        default y
+
+    menu "Inner"
+        visible if INNER_FEATURE
+
+        config INNER_ITEM
+            bool "Item in inner menu"
+            default y
+
+    endmenu
+
+endmenu

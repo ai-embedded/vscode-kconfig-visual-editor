@@ -1,4 +1,4 @@
-# Module C configuration
+
 menu "Module C"
 
 config MODULE_C_ENABLE

@@ -1,30 +1,22 @@
 {
   "displayName": "Kconfig Visual Editor",
-  "description": "Visual editor for Kconfig files with syntax highlighting, auto-completion, validation and menuconfig interface",
-
+  "description": "Visual Kconfig & menuconfig editor for ESP-IDF, Zephyr, and RT-Thread with syntax highlighting and snippets",
   "command.menuconfig.start": "Open Kconfig Visual Editor",
+  "command.menuconfig.reload": "Reload from Disk",
   "command.saveDefconfig": "Save Default Configuration",
-
+  "command.showLog": "Show Log Output",
   "configuration.title": "Kconfig Visual Editor",
-
-  "config.enableValidation": "Enable syntax validation for Kconfig files",
-  "config.autoHeaderPath": "Path to write the generated C header file (default: config.h in the same directory as .config). Supports absolute paths or paths relative to .config directory",
+  "config.autoHeaderPath": "Path to write the generated C header file (generic projects only; RT-Thread always writes rtconfig.h, ESP-IDF writes build/config/sdkconfig.h, and Zephyr writes include/generated/zephyr/autoconf.h). Default: config.h relative to the .config directory; leave empty to disable.",
   "config.uiTheme": "Select the UI theme used by the menuconfig webview",
   "config.uiTheme.default": "Default tree navigation interface",
   "config.uiTheme.modern": "Modern table layout",
-
-  "config.debug.title": "Debug",
-  "config.debug.enabled": "Enable debug mode to show detailed logs in the output panel",
-  "config.debug.menu": "Enable menu-specific debug logging for troubleshooting menu loading issues",
-
-  "config.log.title": "Logging",
-  "config.log.enabled": "Enable general logging for Kconfig operations",
-  "config.log.level": "Set the logging level (debug, info, warning, error)",
-  "config.log.outputChannel": "Show logs in VS Code output panel",
-
-  "config.validation.title": "Validation",
-  "config.validation.checkSymbolReferences": "Verify that symbol references are valid",
-  "config.validation.checkDependencies": "Validate configuration dependencies",
-  "config.validation.warnUnusedSymbols": "Show warnings for unused symbols",
-  "config.rtThread.pkgsDir": "### RT-Thread\nConfigure the `PKGS_DIR` path used to resolve RT-Thread packages. The extension auto-detects common locations and updates this field with the detected value when possible."
+  "config.debug.startup": "Always emit startup timing metrics in webview console.",
+  "config.debug.startupSlowThresholdMs": "Slow startup threshold in milliseconds. When kconfig.debug.startup is off, the startup summary is emitted only for a load that took longer than this.",
+  "config.logging.enabled": "Enable Kconfig output channel logging (info, warnings, and debug details). Error logs are always emitted regardless.",
+  "config.rtThread.rttRoot": "### RT-Thread\nConfigure the RT-Thread SDK root directory (`RTT_ROOT` / `RTT_DIR`) used for standalone RT-Thread application projects.",
+  "config.rtThread.pkgsDir": "### RT-Thread\nConfigure the `PKGS_DIR` path used to resolve RT-Thread packages. The extension auto-detects common locations and updates this field with the detected value when possible.",
+  "config.autoOpen.enabled": "Automatically open the visual editor when switching to the project root Kconfig file (component Kconfig files are not auto-opened).",
+  "config.espIdf.idfPath": "### ESP-IDF\nConfigure the `IDF_PATH` root directory used when opening standalone ESP-IDF projects without `build/config.env`.",
+  "config.prewarm.enabled": "Prewarm Kconfig in memory after activation for trusted single-folder Zephyr, ESP-IDF, or RT-Thread workspaces with an existing configuration/build (disabled by default; non-SDK projects are never prewarmed). Uses extra CPU and memory to reduce opening time.",
+  "config.zephyr.zephyrBase": "### Zephyr\nConfigure the `ZEPHYR_BASE` root directory used for static Kconfig preview when opening Zephyr projects without `build/` artifacts."
 }

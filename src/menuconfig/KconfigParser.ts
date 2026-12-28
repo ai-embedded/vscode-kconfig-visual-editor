@@ -13,36 +13,114 @@
 // limitations under the License.
 
 import * as fs from "fs";
+import * as os from "os";
+import { performance } from "perf_hooks";
 import * as path from "path";
 import { glob, hasMagic } from "glob";
 import { Menu, menuType } from "./Menu";
+import { sortPathsDeterministically } from "./pathOrdering";
 import { MenuNode } from "./MenuNode";
-import { ExpressionParser } from "./ExpressionParser";
+import { ExpressionParser, ExprNode, ExprType } from "./ExpressionParser";
 import { Logger } from "../logger/logger";
 import { VisibilityManager } from "./VisibilityManager";
 import { formatHelpText } from "./helpTextFormatter";
 import { ConcurrentFileProcessor } from "./ConcurrentFileProcessor";
-// import { DependencyScanner } from "./DependencyScanner";
-// import * as vscode from "vscode";
+import { sealMergedDefaults } from "./sharedDefaults";
+
+import { ABSENT_STAMP, sampleFileStamp, stampOfStat } from "./ParsedTreeCache";
+
+export interface ParseSubPhases {
+    buildNodeTreeMs: number;
+
+    sourceResolveMs: number;
+    readWaitMs: number;
+    postProcessMs: number;
+    unifyDefaultsMs: number;
+}
 
 export interface KconfigParserOptions {
     workspaceFolder: string;
     mainKconfigFile: string;
+
+    env?: Record<string, string | undefined>;
 }
 
-/**
- * KconfigParser - Refactored version using MenuNode tree structure.
- * 
- * This implementation matches Kconfiglib's behavior:
- * 1. Builds a complete node tree including if nodes
- * 2. Flattens nodes without prompts (structural flattening)
- * 3. Removes if nodes after flattening
- * 4. Creates implicit submenus based on dependencies
- * 5. Calculates indentation dynamically through parent chain
- */
+export interface SourceGlobExpansion {
+    pattern: string;
+    matchedFiles: string[];
+}
+
+const READ_TIME_ABSENT_STAMP = ABSENT_STAMP;
+
+const UNAME_RELEASE = os.release();
+
+export * from "./kconfigLexer";
+import {
+    BLOCK_CONSTRUCT_KEYWORDS,
+    CONFIGDEFAULT_KEYWORD,
+    DEF_KEYWORD_TO_TYPE,
+    END_KEYWORDS,
+    HELP_KEYWORDS,
+    SOURCE_KEYWORDS,
+    TYPE_KEYWORD_TO_TYPE,
+    commandArgument,
+    expandStringLiteralEnvVars,
+    extractHelpText,
+    extractSymbolNameWithExpansion,
+    expandMacroText,
+    splitMacroArgs,
+    findHelpBlock,
+    KCONFIG_BUILTIN_FUNCTIONS,
+    kconfigCommandKeyword,
+    normalizeLineContinuations,
+    parseDependsOnArgument,
+    parsePromptArgument,
+    parseRangeLine,
+    parseVisibleIfArgument,
+    resolveKconfigVariableValue,
+    resolveRangeBounds,
+    resolveSrctreeRoot,
+    splitConditionalArgument,
+    stripTrailingComment,
+    tryParseAssignment,
+    unescapeKconfigString,
+    rangeBaseForType,
+} from "./kconfigLexer";
+import type { ParsedRangeLine } from "./kconfigLexer";
+import { walkMenus } from "./menuTreeWalk";
+
+const MICROTASK_YIELD: Promise<void> = Promise.resolve();
+
+const M_CONST_PLACEHOLDER = "\u0000M_CONST\u0000";
+const M_QUOTED_RE = /["']m["']/g;
+const M_BARE_RE = /(^|[^A-Za-z0-9_$])m(?![A-Za-z0-9_])/g;
+const HAS_STANDALONE_M_RE = /(?:^|[^A-Za-z0-9_$])m(?![A-Za-z0-9_])|["']m["']/;
+
+function normalizeExprToken(s?: string | null): string | null {
+    if (!s) {
+        return null;
+    }
+    if (s === 'y') {
+        return 'y';
+    }
+    const trimmed = s.trim();
+    return trimmed.length > 0 ? trimmed : null;
+}
+
+function wrapOrExpr(s: string): string {
+    return s.includes('||') ? `(${s})` : s;
+}
+
 export class KconfigParser {
-    private static readonly SOURCE_PREFETCH_BATCH_SIZE = 16;
-    private static readonly SOURCE_PREFETCH_MAX_DEPTH = 2;
+
+    private static readonly SOURCE_PREFETCH_BATCH_SIZE = 100;
+    private static readonly SOURCE_PREFETCH_MAX_DEPTH = 8;
+
+    private static readonly GLOB_MAGIC_CHARS = /[*?[\]{}()!+@\\]/;
+
+    private static readonly BLOCK_NESTING_YIELD_INTERVAL = 32;
+
+    private static readonly MAX_BLOCK_NESTING_DEPTH = 2000;
 
     private workspaceFolder: string;
     private mainKconfigFile: string;
@@ -52,28 +130,40 @@ export class KconfigParser {
     private variables: Map<string, { value: string; isRecursive: boolean }> = new Map();
     private srctreeRoot: string;
 
-    // Performance optimization: File caching
+    private readonly env: Record<string, string | undefined>;
+
     private fileContentCache: Map<string, string[]> = new Map();
-    private expandedVariableCache: Map<string, string> = new Map();
+
+    private inFlightFileReads: Map<string, Promise<string[]>> = new Map();
     private allParsedFiles: Set<string> = new Set();
-    private dependencyExprCache: Map<string, ReturnType<ExpressionParser["parse"]>> = new Map();
+
+    private consumedExternalVariables: Map<string, string> = new Map();
+
+    private failedFileReads: Set<string> = new Set();
+
+    private readTimeStamps: Map<string, string> = new Map();
+
+    private sourceGlobExpansions: Map<string, string[]> = new Map();
+
+    private speculativeExpansionDepth: number = 0;
+    private dependencySymbolSets: Map<string, ReadonlySet<string>> = new Map();
+    private sourceResolveMs = 0;
+    private readWaitMs = 0;
+    private globMagicCache: Map<string, boolean> = new Map();
+    private dirEntriesCache: Map<string, Promise<fs.Dirent[] | null>> = new Map();
+    private lastParsedNodeCount = 0;
     private scheduledPrefetchFiles: Set<string> = new Set();
     private prefetchTasks: Set<Promise<void>> = new Set();
-    private sourcePrefetchQueue: Array<{ filePath: string; depth: number }> = [];
+    private sourcePrefetchQueue: Array<{ filePath: string; depth: number } | undefined> = [];
+    private sourcePrefetchQueueHead = 0;
     private sourcePrefetchWorkerRunning = false;
     private allowBackgroundPrefetch = false;
-    
-    // Performance optimization: Concurrent file processor
+    private hasConfigDefault = false;
+
     private concurrentProcessor: ConcurrentFileProcessor;
-    
-    // File opening tracking
-    private fileOpenCounter: number = 0;
-    private openedFilesList: Array<{index: number, file: string, directive: string, time: Date}> = [];
+
     private activeParsingFiles: Set<string> = new Set();
 
-    /**
-     * Static factory method to create a fully initialized parser
-     */
     public static async create(options: KconfigParserOptions): Promise<KconfigParser> {
         const parser = new KconfigParser(options);
         return parser;
@@ -82,25 +172,15 @@ export class KconfigParser {
     constructor(options: KconfigParserOptions) {
         this.workspaceFolder = options.workspaceFolder;
         this.mainKconfigFile = options.mainKconfigFile;
+        this.env = options.env ?? process.env;
         this.visibilityManager = new VisibilityManager();
         this.exprParser = new ExpressionParser();
 
-        // Initialize concurrent file processor
-        this.concurrentProcessor = new ConcurrentFileProcessor(32);
+        this.concurrentProcessor = new ConcurrentFileProcessor();
 
-        const srctreeEnv = process.env.srctree || process.env.SRCTREE;
-        if (srctreeEnv) {
-            this.srctreeRoot = path.isAbsolute(srctreeEnv)
-                ? srctreeEnv
-                : path.resolve(this.workspaceFolder, srctreeEnv);
-        } else {
-            this.srctreeRoot = path.dirname(this.mainKconfigFile);
-        }
+        this.srctreeRoot = resolveSrctreeRoot(this.workspaceFolder, this.mainKconfigFile, this.env);
     }
 
-    /**
-     * Get the visibility manager instance
-     */
     public getVisibilityManager(): VisibilityManager {
         return this.visibilityManager;
     }
@@ -109,10 +189,40 @@ export class KconfigParser {
         return Array.from(this.allParsedFiles);
     }
 
-    /**
-     * Main parse method - builds tree and converts to Menu array
-     */
-    public async parse(): Promise<Menu[]> {
+    public getConsumedExternalVariables(): ReadonlyMap<string, string> {
+        return new Map(this.consumedExternalVariables);
+    }
+
+    public getSrctreeRoot(): string {
+        return this.srctreeRoot;
+    }
+
+    public getMissingFiles(): string[] {
+        const missing: string[] = [];
+        for (const filePath of this.failedFileReads) {
+            if (this.allParsedFiles.has(filePath)) {
+                missing.push(filePath);
+            }
+        }
+        return missing;
+    }
+
+    public getSourceGlobExpansions(): SourceGlobExpansion[] {
+        return Array.from(this.sourceGlobExpansions, ([pattern, matchedFiles]) => ({
+            pattern,
+            matchedFiles: [...matchedFiles],
+        }));
+    }
+
+    public getReadTimeStamps(): ReadonlyMap<string, string> {
+        return new Map(this.readTimeStamps);
+    }
+
+    public getLastParsedNodeCount(): number {
+        return this.lastParsedNodeCount;
+    }
+
+    public async parse(onMetrics?: (metrics: ParseSubPhases) => void): Promise<Menu[]> {
         Logger.info(() => `Starting Kconfig parsing from: ${this.mainKconfigFile}`);
         const _startTime = Date.now();
         const normalizedMain = path.normalize(this.mainKconfigFile);
@@ -120,50 +230,65 @@ export class KconfigParser {
         this.activeParsingFiles.add(normalizedMain);
         this.allParsedFiles.clear();
         this.allParsedFiles.add(normalizedMain);
-        this.dependencyExprCache.clear();
+        this.consumedExternalVariables.clear();
+        this.failedFileReads.clear();
+        this.sourceGlobExpansions.clear();
+        this.dirEntriesCache.clear();
+        this.sourceResolveMs = 0;
+        this.readWaitMs = 0;
+        this.lastParsedNodeCount = 0;
+        this.speculativeExpansionDepth = 0;
+        this.dependencySymbolSets.clear();
         this.scheduledPrefetchFiles.clear();
         this.prefetchTasks.clear();
         this.sourcePrefetchQueue = [];
+        this.sourcePrefetchQueueHead = 0;
         this.sourcePrefetchWorkerRunning = false;
         this.allowBackgroundPrefetch = true;
-        
+        this.hasConfigDefault = false;
+
         try {
-            // Step 1: Build complete node tree (including if nodes)
+
             const root = await this.buildNodeTree(this.mainKconfigFile);
-            Logger.debugParser('After buildNodeTree - structure built');
+            const treeBuiltAt = Date.now();
 
-            // Step 2: Build select relationships to identify which configs are selected
-            // This must be done before flattening to preserve the select information
-            this.buildSelectRelationshipsInTree(root);
-            Logger.debugParser('After buildSelectRelationshipsInTree - relationships built');
-
-            // Step 3: Flatten nodes without prompts (structural operation)
-            // But preserve nodes that are selected even if they have no prompt
-            this.flatten(root);
-            Logger.debugParser('After flatten - structure flattened');
-
-            // Step 4: Remove if nodes (already flattened)
-            this.removeIfs(root);
-            Logger.debugParser('After removeIfs - conditional nodes processed');
-
-            // Step 5: Propagate menu 'visible if' and 'depends on'
             this.propagateMenuConditions(root);
-            Logger.debugParser('After propagateMenuConditions - menu conditions propagated');
 
-            // Step 6: Create implicit submenus based on dependencies
+            this.mergeConfigDefaults(root);
+
             this.createImplicitMenus(root);
-            Logger.debugParser('After createImplicitMenus - implicit menus created');
-            
-            // Step 7: Convert to Menu array with dynamic indent calculation
+
+            this.flatten(root);
+
             const menus = this.convertToMenuArray(root);
-            
-            // Step 8: Build reverse select relationships in Menu array
-            this.buildSelectRelationships(menus);
-            
+
+            const collected = this.collectPostProcessGroups(menus);
+            this.lastParsedNodeCount = collected.nodeCount;
+            this.buildSelectRelationships(
+                collected.menuMap,
+                collected.multiGroups,
+                collected.choiceMemberNames,
+                collected.selectors
+            );
+
+            this.reResolveSplitSymbolRanges(collected.rangedMenus, collected.finalRangeTypes);
+
+            this.unifySameNameSymbolTypes(collected.multiGroups, collected.finalExplicitTypes);
+
+            const defaultsStartedAt = Date.now();
+            this.unifySameNameSymbolDefaults(collected.multiGroups);
+
             const _endTime = Date.now();
+            onMetrics?.({
+                buildNodeTreeMs: treeBuiltAt - _startTime,
+                sourceResolveMs: Math.round(this.sourceResolveMs),
+                readWaitMs: Math.round(this.readWaitMs),
+                postProcessMs: defaultsStartedAt - treeBuiltAt,
+                unifyDefaultsMs: _endTime - defaultsStartedAt,
+            });
             Logger.info(() => `Parsing completed in ${_endTime - _startTime}ms`);
             Logger.info(() => `Total menus parsed: ${menus.length}`);
-            
+
             return menus;
         } catch (error) {
             Logger.error(`Error parsing Kconfig: ${error}`);
@@ -171,123 +296,334 @@ export class KconfigParser {
         } finally {
             this.allowBackgroundPrefetch = false;
             this.sourcePrefetchQueue = [];
+            this.sourcePrefetchQueueHead = 0;
             this.activeParsingFiles.clear();
+            this.dirEntriesCache.clear();
         }
     }
 
-    /**
-     * Build a complete node tree from Kconfig files.
-     * This creates MenuNode objects including if nodes.
-     */
+    private collectPostProcessGroups(menus: Menu[]): {
+        nodeCount: number;
+        rangedMenus: Menu[];
+        finalRangeTypes: Map<string, menuType>;
+        finalExplicitTypes: Map<string, menuType>;
+        multiGroups: Map<string, Menu[]>;
+        menuMap: Map<string, Menu>;
+        choiceMemberNames: Set<string>;
+        selectors: Menu[];
+    } {
+        let nodeCount = 0;
+        const rangedMenus: Menu[] = [];
+        const finalRangeTypes = new Map<string, menuType>();
+        const finalExplicitTypes = new Map<string, menuType>();
+        const firstNode = new Map<string, Menu>();
+        const multiGroups = new Map<string, Menu[]>();
+        const menuMap = new Map<string, Menu>();
+        const choiceMemberNames = new Set<string>();
+        const selectors: Menu[] = [];
+
+        walkMenus(menus, (menu) => {
+            nodeCount += 1;
+            if (menu.select && menu.select.length > 0) {
+                selectors.push(menu);
+            }
+            if (menu.type === menuType.choice) {
+                if (menu.name && !menuMap.has(menu.name)) {
+                    menuMap.set(menu.name, menu);
+                }
+                if (menu.children) {
+                    for (const child of menu.children) {
+                        if (child.name) {
+                            choiceMemberNames.add(child.name);
+                        }
+                    }
+                }
+
+                return;
+            }
+            if (!menu.name) {
+                return;
+            }
+            menuMap.set(menu.name, menu);
+            if (menu.type === menuType.int || menu.type === menuType.hex) {
+                finalRangeTypes.set(menu.name, menu.type);
+            }
+            if (menu.ranges && menu.ranges.length > 0) {
+                rangedMenus.push(menu);
+            }
+
+            if (menu.declaredTypeExplicitly) {
+                finalExplicitTypes.set(menu.name, menu.type);
+            }
+            let group = multiGroups.get(menu.name);
+            if (group) {
+                group.push(menu);
+            } else {
+                const first = firstNode.get(menu.name);
+                if (first === undefined) {
+                    firstNode.set(menu.name, menu);
+                } else {
+                    group = [first, menu];
+                    multiGroups.set(menu.name, group);
+                    firstNode.delete(menu.name);
+                }
+            }
+        });
+
+        return {
+            nodeCount,
+            rangedMenus,
+            finalRangeTypes,
+            finalExplicitTypes,
+            multiGroups,
+            menuMap,
+            choiceMemberNames,
+            selectors,
+        };
+    }
+
+    private reResolveSplitSymbolRanges(
+        rangedMenus: Menu[],
+        finalTypes: Map<string, menuType>
+    ): void {
+        for (const menu of rangedMenus) {
+            const ranges = menu.ranges;
+            if (!ranges || ranges.length === 0) {
+                continue;
+            }
+            const merged = finalTypes.get(menu.name);
+            if (merged === undefined || merged === menu.type) {
+                continue;
+            }
+            if (rangeBaseForType(merged) === rangeBaseForType(menu.type)) {
+                continue;
+            }
+            let changed = false;
+            for (const entry of ranges) {
+                if (entry.lowToken === undefined || entry.highToken === undefined) {
+                    continue;
+                }
+                const bounds = resolveRangeBounds(
+                    { lowToken: entry.lowToken, highToken: entry.highToken, condition: entry.condition },
+                    merged,
+                    menu.name
+                );
+                if (!bounds) {
+
+                    continue;
+                }
+                if (bounds.low !== entry.low || bounds.high !== entry.high) { /* intentionally empty */
+                }
+                entry.low = bounds.low;
+                entry.high = bounds.high;
+                changed = true;
+            }
+            if (changed) {
+
+                const last = ranges[ranges.length - 1];
+                menu.range = [last.low, last.high];
+            }
+        }
+    }
+
+    private unifySameNameSymbolTypes(
+        multiGroups: Map<string, Menu[]>,
+        finalType: Map<string, menuType>
+    ): void {
+
+        let unifiedNodes = 0;
+        let unifiedSymbols = 0;
+        for (const [name, group] of multiGroups) {
+            const target = finalType.get(name);
+            if (target === undefined) {
+                continue;
+            }
+            let touched = false;
+            for (const menu of group) {
+                if (menu.type !== target) {
+                    menu.type = target;
+
+                    menu.declaredTypeExplicitly = true;
+                    touched = true;
+                    unifiedNodes += 1;
+                }
+            }
+            if (touched) {
+                unifiedSymbols += 1;
+            }
+        }
+        if (unifiedNodes > 0) { /* intentionally empty */
+        }
+    }
+
+    private unifySameNameSymbolDefaults(multiGroups: Map<string, Menu[]>): void {
+        let unifiedSymbols = 0;
+        let unifiedEntries = 0;
+        for (const [, group] of multiGroups) {
+
+            let hasDefaults = false;
+            for (const node of group) {
+                if (node.defaults && node.defaults.length > 0) {
+                    hasDefaults = true;
+                    break;
+                }
+            }
+            if (!hasDefaults) {
+                continue;
+            }
+            const merged: NonNullable<Menu['defaults']> = [];
+            for (const node of group) {
+                if (!node.defaults || node.defaults.length === 0) {
+                    continue;
+                }
+                const dep = (node.dependsOn || "").trim();
+                for (const def of node.defaults) {
+                    if (dep === "") {
+                        merged.push(def);
+                        continue;
+                    }
+                    const own = (def.condition || "").trim();
+                    merged.push({
+                        value: def.value,
+                        condition: own === "" ? dep : `(${own}) && (${dep})`,
+                    });
+                }
+            }
+            const shared = sealMergedDefaults(merged);
+            for (const node of group) {
+                node.defaults = shared ?? merged.map(def => ({ ...def }));
+                unifiedEntries += 1;
+            }
+            unifiedSymbols += 1;
+        }
+        if (unifiedSymbols > 0) { /* intentionally empty */
+        }
+    }
+
     private async buildNodeTree(filepath: string): Promise<MenuNode> {
         const root = new MenuNode();
         root.is_menuconfig = true; // Root is treated as menuconfig
         root.node_type = 'menuconfig';
-        
-        // Read and parse the main file
+
+        const readStarted = performance.now();
         const lines = await this.readFile(filepath);
+        this.readWaitMs += performance.now() - readStarted;
         await this.parseLines(lines, root, filepath);
-        
+
         return root;
     }
 
-    /**
-     * Parse lines and build node tree
-     */
     private async parseLines(
-        lines: string[], 
-        parent: MenuNode, 
+        lines: string[],
+        parent: MenuNode,
         currentFile: string,
         startIndex: number = 0,
-        endToken: string | null = null
+        endToken: string | null = null,
+        depth: number = 0
     ): Promise<number> {
+
+        if (depth > 0 && depth % KconfigParser.BLOCK_NESTING_YIELD_INTERVAL === 0) {
+            await MICROTASK_YIELD;
+        }
+
         let i = startIndex;
         while (i < lines.length) {
             const line = lines[i].trim();
-            
-            
-            // Skip empty lines and comments
+
             if (!line || line.startsWith('#')) {
                 i++;
                 continue;
             }
-            // Check for end token
-            // Note: endmenu/endif/endchoice might have comments after them
-            if (endToken && (line === endToken || line.startsWith(endToken + ' ') || line.startsWith(endToken + '\t'))) {
-                Logger.debugParser(`Found endToken '${endToken}' at line ${i} (current file: ${currentFile}), returning ${i + 1}`);
+
+            const keyword = kconfigCommandKeyword(line);
+
+            if (endToken !== null && keyword === endToken) {
                 return i + 1;
             }
-            
-            // Handle variable assignments (e.g., RTT_DIR := ../../..)
-            const assignmentMatch = line.match(/^([A-Za-z0-9_]+)\s*(?::=|\+=|=)\s*(.*)$/);
-            if (assignmentMatch) {
-                const [, varName, rawValue] = assignmentMatch;
-                const operator = line.includes(':=') ? ':='
-                    : line.includes('+=') ? '+='
-                    : '=';
-                let value = rawValue.trim();
 
-                if (operator === '+=') {
-                    const existing = this.variables.get(varName);
-                    const separator = existing && existing.value && !existing.value.endsWith(' ') ? ' ' : '';
-                    const appended = existing ? `${existing.value}${separator}${value}` : value;
-                    this.variables.set(varName, {
-                        value: appended,
-                        isRecursive: existing ? existing.isRecursive : true,
-                    });
-                    Logger.debugParser(`Append variable: ${varName} += ${value} -> ${appended}`);
-                } else {
-                    if (operator === ':=') {
-                        value = this.expandKconfigString(value);
-                    }
-                    this.variables.set(varName, {
-                        value,
-                        isRecursive: operator === '=',
-                    });
-                    Logger.debugParser(`Set variable: ${varName} ${operator} ${value}`);
-                }
+            if (endToken !== null && keyword !== null && END_KEYWORDS.has(keyword)) {
+                Logger.warn(
+                    `[BLOCK_PARSER] ${currentFile}:${i + 1}: found '${keyword}' while the innermost open block ` +
+                    `expects '${endToken}' (a '${endToken}' is likely missing before this line); ` +
+                    `'${keyword}' is handed back to the enclosing scope`
+                );
+                return i;
+            }
 
+            if (keyword === null) {
                 i++;
                 continue;
             }
 
-            // Handle menu-level properties: 'visible if' and 'depends on'
-            // Only valid when we're inside a 'menu' block
             if (parent.node_type === 'menu') {
-                if (line.startsWith('visible if ')) {
-                    const cond = line.substring('visible if '.length).trim();
-                    if (parent.visibility) {
-                        // add parentheses if needed for OR precedence
-                        parent.visibility = this.andExpr(parent.visibility, cond);
-                    } else {
-                        parent.visibility = cond;
+                if (keyword === 'visible') {
+                    const cond = parseVisibleIfArgument(this.expandConditionText(commandArgument(line, keyword)));
+                    if (cond) {
+                        if (parent.visibility) {
+
+                            parent.visibility = this.andExpr(parent.visibility, cond);
+                        } else {
+                            parent.visibility = cond;
+                        }
                     }
                     i++;
                     continue;
                 }
-                if (line.startsWith('depends on ')) {
-                    const dep = line.substring('depends on '.length).trim();
-                    if (parent.dep) {
-                        parent.dep = this.andExpr(parent.dep, dep);
-                    } else {
-                        parent.dep = dep;
-                    }
-                    // 同步写入 Menu（容器）自身的 dependsOn，便于可见性评估
-                    if (parent.item) {
-                        const combined = this.andExpr(parent.dep, parent.visibility || undefined) || parent.dep || '';
-                        parent.item.dependsOn = combined;
+                if (keyword === 'depends') {
+                    const dep = parseDependsOnArgument(this.expandConditionText(commandArgument(line, keyword)));
+                    if (dep) {
+                        if (parent.dep) {
+                            parent.dep = this.andExpr(parent.dep, dep);
+                        } else {
+                            parent.dep = dep;
+                        }
+
+                        if (parent.item) {
+                            parent.item.dependsOn = parent.dep || '';
+                        }
                     }
                     i++;
                     continue;
                 }
             }
-            
-            // Handle mainmenu statement
-            if (line.startsWith('mainmenu ')) {
-                const title = this.extractQuotedString(line.substring(9));
-                Logger.debugParser(`Found mainmenu: "${title}"`);
-                
-                // Set the root node's title
+
+            if (HELP_KEYWORDS.has(keyword)) {
+                const { help, next } = this.readHelpText(lines, i, currentFile);
+                if (parent.node_type === 'menu' && parent.item) {
+                    parent.item.help = help;
+                } else if (help) {
+                    Logger.warn(
+                        `[BLOCK_PARSER] ${currentFile}:${i + 1}: '${keyword}' has no entry to attach to ` +
+                        `(enclosing block is '${parent.node_type ?? 'file scope'}'); the help text is dropped`
+                    );
+                }
+                i = next;
+                continue;
+            }
+
+            if (!BLOCK_CONSTRUCT_KEYWORDS.has(keyword)) {
+
+                if (line.indexOf('=') !== -1) {
+                    this.tryApplyAssignment(line);
+                }
+                i++;
+                continue;
+            }
+
+            const argument = commandArgument(line, keyword);
+
+            if (keyword === 'mainmenu') {
+
+                const prompt = parsePromptArgument(argument, this.expandPromptText, this.expandConditionText);
+                if (!prompt) {
+                    Logger.warn(
+                        `[BLOCK_PARSER] ${currentFile}:${i + 1}: 'mainmenu' requires a quoted title, statement ignored`
+                    );
+                    i++;
+                    continue;
+                }
+                const title = prompt.text;
+
                 if (!parent.prompt) {
                     parent.prompt = [title, 'y'];
                     parent.item = this.createMenu({
@@ -299,18 +635,15 @@ export class KconfigParser {
                         hasPrompt: true,
                         isMainMenu: true,
                     });
-                    Logger.debugParser(`Created mainmenu item: title="${title}", type=menu, isMenuconfig=false, isVisible=true`);
                 }
                 i++;
                 continue;
             }
-            
-            
-            // Handle if blocks
-            if (line.startsWith('if ')) {
-                const condition = line.substring(3).trim();
 
-                // Create if node
+            if (keyword === 'if') {
+                this.assertBlockNestingDepth(depth + 1, currentFile, i, keyword);
+                const condition = this.expandConditionText(stripTrailingComment(argument));
+
                 const ifNode = new MenuNode();
                 ifNode.node_type = 'if';
                 ifNode.item = null; // if nodes have no item
@@ -322,24 +655,30 @@ export class KconfigParser {
 
                 parent.addChild(ifNode);
 
-                // Parse if block contents recursively
-                const nextIndex = await this.parseLines(lines, ifNode, currentFile, i + 1, 'endif');
+                const nextIndex = await this.parseLines(lines, ifNode, currentFile, i + 1, 'endif', depth + 1);
                 i = nextIndex;
                 continue;
             }
-            
-            // Handle menu blocks
-            if (line.startsWith('menu ')) {
-                const title = this.extractQuotedString(line.substring(5));
+
+            if (keyword === 'menu') {
+                this.assertBlockNestingDepth(depth + 1, currentFile, i, keyword);
+
+                const prompt = parsePromptArgument(argument, this.expandPromptText, this.expandConditionText);
+                if (!prompt) {
+                    Logger.warn(
+                        `[BLOCK_PARSER] ${currentFile}:${i + 1}: 'menu' requires a quoted title, an empty title is used`
+                    );
+                }
+                const title = prompt ? prompt.text : '';
+                const titleCondition = prompt ? prompt.condition : 'y';
 
                 const menuNode = new MenuNode();
                 menuNode.node_type = 'menu';
                 menuNode.is_menuconfig = false;  // FIX: menu is NOT menuconfig!
-                menuNode.prompt = [title, 'y'];
+                menuNode.prompt = [title, titleCondition];
                 menuNode.filename = currentFile;
                 menuNode.linenr = i + 1;
 
-                // Create associated Menu object
                 menuNode.item = this.createMenu({
                     name: '',
                     title: title,
@@ -351,76 +690,68 @@ export class KconfigParser {
 
                 parent.addChild(menuNode);
 
-                // Parse menu contents
-                i = await this.parseLines(lines, menuNode, currentFile, i + 1, 'endmenu');
+                i = await this.parseLines(lines, menuNode, currentFile, i + 1, 'endmenu', depth + 1);
                 continue;
             }
 
-            // Handle comment entries
-            if (line.startsWith('comment ')) {
-                const commentNode = await this.parseComment(lines, i, currentFile);
+            if (keyword === 'comment') {
+                const commentNode = await this.parseComment(lines, i, currentFile, argument);
                 if (commentNode) {
                     parent.addChild(commentNode);
-                    i = commentNode.nextIndex || i + 1;
+                    i = commentNode.nextIndex ?? i + 1;
                 } else {
                     i++;
                 }
                 continue;
             }
-            
-            // Handle choice blocks
-            if (line.startsWith('choice')) {
-                // Extract choice name if present (e.g., "choice BSP_ROOTFS_TYPE" vs just "choice")
-                const choiceName = line.trim() === 'choice' ? null : line.substring(6).trim();
-                const choiceNode = await this.parseChoice(lines, i, currentFile, choiceName);
+
+            if (keyword === 'choice') {
+
+                this.assertBlockNestingDepth(depth + 1, currentFile, i, keyword);
+                const choiceName = extractSymbolNameWithExpansion(argument, this.expandNameMacro);
+                const choiceNode = await this.parseChoice(lines, i, currentFile, choiceName, depth + 1);
                 if (choiceNode) {
                     parent.addChild(choiceNode);
-                    i = choiceNode.nextIndex || i + 1;
+                    i = choiceNode.nextIndex ?? i + 1;
                 } else {
                     i++;
                 }
                 continue;
             }
-            
-            // Handle config/menuconfig
-            if (line.startsWith('config ') || line.startsWith('menuconfig ')) {
-////console.log(`parseLines: Found config at line ${i}: '${line}'`);
-                const configNode = await this.parseConfig(lines, i, currentFile);
+
+            if (keyword === 'config' || keyword === 'menuconfig' || keyword === CONFIGDEFAULT_KEYWORD) {
+                const configNode = this.parseConfig(
+                    lines, i, currentFile, keyword === 'menuconfig', argument,
+                    keyword === CONFIGDEFAULT_KEYWORD
+                );
                 if (configNode) {
                     parent.addChild(configNode);
-////console.log(`parseLines: parseConfig returned, next index is ${configNode.nextIndex}`);
-                    i = configNode.nextIndex || i + 1;
+                    i = configNode.nextIndex ?? i + 1;
                 } else {
                     i++;
                 }
                 continue;
             }
-            
-            // Handle source/rsource/osource/orsource directives
-            if (line.startsWith('source ') || line.startsWith('rsource ') ||
-                line.startsWith('osource ') || line.startsWith('orsource ')) {
-                const sourceResult = await this.parseSource(line, currentFile);
+
+            if (SOURCE_KEYWORDS.has(keyword)) {
+                const resolveStarted = performance.now();
+                const sourceResult = await this.parseSource(keyword, argument, currentFile);
+                this.sourceResolveMs += performance.now() - resolveStarted;
                 if (sourceResult) {
-                    const sourceFiles = this.deduplicateSourceFiles(sourceResult.files);
-                    await this.preloadSourceFiles(sourceFiles, line);
-////console.log(`[parseLines] Loading ${sourceFiles.length} file(s) from source directive`);
-                    for (const sourceFile of sourceFiles) {
-                        const normalizedSource = path.normalize(sourceFile);
+
+                    const sourceFiles = sourceResult.files;
+                    if (sourceFiles.length > 1) {
+                        void this.preloadSourceFiles(sourceFiles, line);
+                    }
+                    for (const normalizedSource of sourceFiles) {
                         if (this.activeParsingFiles.has(normalizedSource)) {
                             Logger.warn(`Detected recursive source include, skipping: ${normalizedSource}`);
                             continue;
                         }
-                        this.fileOpenCounter++;
-                        this.openedFilesList.push({
-                            index: this.fileOpenCounter,
-                            file: normalizedSource,
-                            directive: line,
-                            time: new Date(),
-                        });
                         this.allParsedFiles.add(normalizedSource);
-////console.log(`[parseLines] Loading source file: ${normalizedSource}`);
+                        const readStarted = performance.now();
                         const sourceLines = await this.readFile(normalizedSource);
-////console.log(`[parseLines] Read ${sourceLines.length} lines from ${normalizedSource}`);
+                        this.readWaitMs += performance.now() - readStarted;
                         if (sourceLines.length === 0) {
                             if (!sourceResult.optional) {
                                 Logger.warn(`Source file not found or empty: ${normalizedSource}`);
@@ -429,7 +760,8 @@ export class KconfigParser {
                         }
                         this.activeParsingFiles.add(normalizedSource);
                         try {
-                            await this.parseLines(sourceLines, parent, normalizedSource);
+
+                            await this.parseLines(sourceLines, parent, normalizedSource, 0, null, depth);
                         } finally {
                             this.activeParsingFiles.delete(normalizedSource);
                         }
@@ -440,43 +772,107 @@ export class KconfigParser {
                 i++;
                 continue;
             }
-            
+
             i++;
         }
-        
+
+        if (endToken !== null) {
+            Logger.warn(
+                `[BLOCK_PARSER] ${currentFile}: reached end of file while looking for '${endToken}' ` +
+                `(block opened before line ${startIndex + 1}); the block is closed here`
+            );
+        }
+
         return i;
     }
 
-    /**
-     * Parse a config or menuconfig item
-     */
-    private async parseConfig(lines: string[], startIndex: number, currentFile: string): Promise<MenuNode | null> {
+    private tryApplyAssignment(trimmedLine: string): boolean {
+        const assignment = tryParseAssignment(trimmedLine);
+        if (!assignment) {
+            return false;
+        }
+
+        const { name: varName, operator } = assignment;
+        let value = assignment.value;
+
+        if (operator === '+=') {
+            const existing = this.variables.get(varName);
+            const separator = existing && existing.value && !existing.value.endsWith(' ') ? ' ' : '';
+            const appended = existing ? `${existing.value}${separator}${value}` : value;
+            this.variables.set(varName, {
+                value: appended,
+                isRecursive: existing ? existing.isRecursive : true,
+            });
+            return true;
+        }
+
+        if (operator === ':=') {
+
+            value = this.expandMacroTextWithFunctions(value);
+        }
+        this.variables.set(varName, {
+            value,
+            isRecursive: operator === '=',
+        });
+        return true;
+    }
+
+    private readHelpText(
+        lines: string[],
+        helpLineIndex: number,
+        currentFile: string
+    ): { help: string; next: number } {
+        const block = findHelpBlock(lines, helpLineIndex, `${currentFile}:${helpLineIndex + 1}`);
+        return {
+            help: formatHelpText(extractHelpText(lines, block)),
+            next: block.end > helpLineIndex ? block.end : helpLineIndex + 1,
+        };
+    }
+
+    private assertBlockNestingDepth(
+        depth: number,
+        currentFile: string,
+        lineIndex: number,
+        keyword: string
+    ): void {
+        if (depth <= KconfigParser.MAX_BLOCK_NESTING_DEPTH) {
+            return;
+        }
+        throw new Error(
+            `[BLOCK_PARSER] ${currentFile}:${lineIndex + 1}: '${keyword}' is nested ${depth} blocks deep, ` +
+            `which exceeds the maximum supported nesting depth of ${KconfigParser.MAX_BLOCK_NESTING_DEPTH}. ` +
+            `This almost always means a missing 'endmenu'/'endif'/'endchoice' or a generated file; ` +
+            `flatten the structure or split it across sourced files.`
+        );
+    }
+
+    private parseConfig(
+        lines: string[],
+        startIndex: number,
+        currentFile: string,
+        isMenuconfig: boolean,
+        argument: string,
+        isConfigDefault: boolean = false
+    ): MenuNode | null {
         const firstLine = lines[startIndex].trim();
-        const isMenuconfig = firstLine.startsWith('menuconfig ');
-        const match = firstLine.match(/^(?:menu)?config\s+([A-Z0-9_]+)/);
-        
-        if (!match) {
+        const _configName = extractSymbolNameWithExpansion(argument, this.expandNameMacro);
+
+        if (!_configName) {
+
+            Logger.warn(
+                `[CONFIG_PARSER] ${currentFile}:${startIndex + 1}: could not read a symbol name from "${firstLine}", entry ignored`
+            );
             return null;
         }
-        
-        const _configName = match[1];
-        
-        // Debug log for config/menuconfig parsing
-        if (isMenuconfig) {
-////console.log('[MENUCONFIG_PARSER_DEBUG] ========================================');
-////console.log('[MENUCONFIG_PARSER_DEBUG] Found menuconfig at line', startIndex + 1, 'in file:', currentFile);
-////console.log('[MENUCONFIG_PARSER_DEBUG] Name:', configName);
-////console.log('[MENUCONFIG_PARSER_DEBUG] Type: menuconfig (with checkbox!)');
-////console.log('[MENUCONFIG_PARSER_DEBUG] ========================================');
-        }
-        
+
         const node = new MenuNode();
         node.node_type = isMenuconfig ? 'menuconfig' : 'config';
         node.is_menuconfig = isMenuconfig;
         node.filename = currentFile;
         node.linenr = startIndex + 1;
 
-        // Create associated Menu object
+        let optionEnvDefaultIndex: number | undefined;
+
         const menu: Menu = this.createMenu({
             name: _configName,
             title: '',
@@ -484,301 +880,339 @@ export class KconfigParser {
             isMenuconfig: isMenuconfig,
             linenr: startIndex + 1,
         });
-        
+
         node.item = menu;
-        
-        // Parse config properties
+
         let i = startIndex + 1;
         let hasPrompt = false;
-        
+
+        let pendingRanges: ParsedRangeLine[] | undefined;
+        let unconditionalSelectTargets: Set<string> | undefined;
+        let unconditionalImplyTargets: Set<string> | undefined;
+        let selectTargetSet: Set<string> | undefined;
+        let implyTargetSet: Set<string> | undefined;
+
         while (i < lines.length) {
             const line = lines[i].trim();
-            
-            
+
             if (!line || line.startsWith('#')) {
                 i++;
                 continue;
             }
-            
-            // Check for new top-level statement
-            // We break on new config/menu/choice/if statements
-            // and also on source directives. This is critical because
-            // rsource/source/osource/orsource must be handled by the
-            // outer parseLines() loop instead of being consumed inside
-            // a config block. Otherwise files like components/libc/Kconfig
-            // that contain rsource "posix/Kconfig" within a menu would be
-            // swallowed by the preceding config parser and never loaded,
-            // causing select relationships (e.g. RT_USING_POSIX_FS ->
-            // DFS_USING_POSIX) to be missing.
-            // Note: choice can be standalone (anonymous) or have a name.
-            if (
-                line.match(/^(config|menuconfig|menu|if|comment)\s/) ||
-                line === 'choice' ||
-                line.startsWith('choice ') ||
-                line.startsWith('source ') ||
-                line.startsWith('rsource ') ||
-                line.startsWith('osource ') ||
-                line.startsWith('orsource ')
-            ) {
-                Logger.debugParser(`[CONFIG_PARSER] Breaking at top-level directive within config ${_configName}: '${line}'`);
-                break;
-            }
-            
-            // Break on end tokens that belong to parent scopes
-            // We need to leave these for the parent parseLines to handle
-            // Note: end tokens might have comments after them
-            if (line === 'endif' || line === 'endmenu' || line === 'endchoice' ||
-                line.startsWith('endif ') || line.startsWith('endmenu ') || line.startsWith('endchoice ')) {
-                break;
-            }
-            
-            // Parse type and prompt
-            const typeMatch = line.match(/^(bool|tristate|string|int|hex)(?:\s+(.*))?$/);
-            if (typeMatch) {
-                const [, typeKeyword, rest] = typeMatch;
-                menu.type = typeKeyword as menuType;
 
-                if (rest) {
-                    const promptMatch = rest.match(/"([^"]+)"/);
-                    if (promptMatch) {
-                        menu.title = promptMatch[1];
-                        const firstQuote = rest.indexOf('"');
-                        const secondQuote = rest.indexOf('"', firstQuote + 1);
-                        let cond = 'y';
-                        if (secondQuote !== -1) {
-                            const after = rest.substring(secondQuote + 1).trim();
-                            if (after.startsWith('if ')) {
-                                cond = after.substring(3).trim();
-                            }
-                        }
-                        node.prompt = [promptMatch[1], cond];
-                        hasPrompt = true;
+            const keyword = kconfigCommandKeyword(line);
+            if (keyword === null) {
+                i++;
+                continue;
+            }
+
+            if (BLOCK_CONSTRUCT_KEYWORDS.has(keyword)) {
+                break;
+            }
+
+            if (END_KEYWORDS.has(keyword)) {
+                break;
+            }
+
+            const argumentText = commandArgument(line, keyword);
+
+            const declaredType = TYPE_KEYWORD_TO_TYPE[keyword];
+            if (declaredType !== undefined) {
+                menu.type = declaredType;
+
+                menu.declaredTypeExplicitly = true;
+
+                const prompt = argumentText ? parsePromptArgument(argumentText, this.expandPromptText, this.expandConditionText) : null;
+                if (prompt) {
+                    menu.title = prompt.text;
+                    node.prompt = [prompt.text, prompt.condition];
+                    hasPrompt = true;
+                }
+                i++;
+                continue;
+            }
+
+            if (keyword === 'prompt') {
+                const prompt = parsePromptArgument(argumentText, this.expandPromptText, this.expandConditionText);
+                if (prompt) {
+                    menu.title = prompt.text;
+                    node.prompt = [prompt.text, prompt.condition];
+                    hasPrompt = true;
+                } else {
+                    Logger.warn(
+                        `[CONFIG_PARSER] ${currentFile}:${i + 1}: ${_configName} has a 'prompt' without a quoted string, ignored`
+                    );
+                }
+                i++;
+                continue;
+            }
+
+            if (keyword === 'depends') {
+                const dep = parseDependsOnArgument(this.expandConditionText(argumentText));
+                if (dep) {
+
+                    if (node.explicit_dep) {
+                        node.explicit_dep = `(${node.explicit_dep}) && (${dep})`;
+                    } else {
+                        node.explicit_dep = dep;
                     }
+
+                    if (node.dep) {
+                        node.dep = `(${node.dep}) && (${dep})`;
+                    } else {
+                        node.dep = dep;
+                    }
+                    menu.dependsOn = node.dep;
                 }
                 i++;
                 continue;
             }
-            
-            // Parse depends on
-            if (line.startsWith('depends on ')) {
-                const dep = line.substring(11).trim();
-                // Store explicit depends on separately
-                if (node.explicit_dep) {
-                    node.explicit_dep = `(${node.explicit_dep}) && (${dep})`;
-                } else {
-                    node.explicit_dep = dep;
-                }
-                // Also add to general dependencies
-                if (node.dep) {
-                    node.dep = `(${node.dep}) && (${dep})`;
-                } else {
-                    node.dep = dep;
-                }
-                menu.dependsOn = node.dep;
-            }
 
-            const defBoolMatch = line.match(/^def_bool\s+(.+)$/);
-            if (defBoolMatch) {
-                const defLine = defBoolMatch[1].trim();
-                const ifIndex = defLine.indexOf(' if ');
-                let defaultValue: string;
-                let condition: string | undefined;
+            const defType = DEF_KEYWORD_TO_TYPE[keyword];
+            if (defType !== undefined || keyword === 'default') {
 
-                if (ifIndex > -1) {
-                    defaultValue = defLine.substring(0, ifIndex).trim();
-                    condition = defLine.substring(ifIndex + 4).trim();
-                    Logger.debugParser(`[DEFAULT_PARSER] ${_configName} -> def_bool "${defaultValue}" if ${condition}`);
-                } else {
-                    defaultValue = defLine.trim();
-                    Logger.debugParser(`[DEFAULT_PARSER] ${_configName} -> def_bool "${defaultValue}"`);
+                const expandedArgument = this.expandDefaultValueText(argumentText);
+                const split = splitConditionalArgument(expandedArgument);
+                const value = split.value;
+
+                const condition = split.condition
+                    ? this.transformMForCondition(split.condition)
+                    : split.condition;
+                if (!value) {
+
+                    if (!expandedArgument.trim()) {
+                        Logger.warn(
+                            `[DEFAULT_PARSER] ${currentFile}:${i + 1}: ${_configName} has a '${keyword}' without a value, ignored`
+                        );
+                        i++;
+                        continue;
+                    }
+                    if (defType !== undefined) {
+                        menu.type = defType;
+
+                        menu.declaredTypeExplicitly = true;
+                    }
+                    if (!menu.defaults) {
+                        menu.defaults = [];
+                    }
+                    menu.defaults.push({ value: "n", condition });
+                    i++;
+                    continue;
                 }
 
-                defaultValue = this.expandDefaultValue(defaultValue);
+                if (defType !== undefined) {
+                    menu.type = defType;
 
-                menu.type = menuType.bool;
+                    menu.declaredTypeExplicitly = true;
+                }
+
                 if (!menu.defaults) {
                     menu.defaults = [];
                 }
-                menu.defaults.push({ value: defaultValue, condition });
+                menu.defaults.push({ value: this.expandDefaultValue(value), condition });
                 i++;
                 continue;
             }
-            
-            // Parse default value (support: default VALUE [if CONDITION])
-            if (line.startsWith('default ')) {
-                const defaultLine = line.substring(8).trim();
-                const ifIndex = defaultLine.indexOf(' if ');
-                let defaultValue: string;
-                let condition: string | undefined;
 
-                if (ifIndex > -1) {
-                    defaultValue = defaultLine.substring(0, ifIndex).trim();
-                    condition = defaultLine.substring(ifIndex + 4).trim();
-                    Logger.debugParser(`[DEFAULT_PARSER] ${_configName} -> default "${defaultValue}" if ${condition}`);
-                } else {
-                    defaultValue = defaultLine.trim();
-                    Logger.debugParser(`[DEFAULT_PARSER] ${_configName} -> default "${defaultValue}"`);
-                }
-
-                defaultValue = this.expandDefaultValue(defaultValue);
-
-                // 收集到 defaults 列表，按照出现顺序保存（Kconfig 语义为最后一个命中的 default 生效）
-                if (!menu.defaults) {
-                    menu.defaults = [];
-                }
-                menu.defaults.push({ value: defaultValue, condition });
-            }
-
-            if (line.startsWith('option ')) {
-                const optionContent = line.substring(7).trim();
+            if (keyword === 'option') {
+                const optionContent = stripTrailingComment(argumentText);
                 if (optionContent.startsWith('env')) {
                     const envMatch = optionContent.match(/env\s*=\s*"?([A-Za-z0-9_]+)"?/);
                     if (envMatch) {
                         menu.optionEnvVar = envMatch[1];
-                        Logger.debugParser(`[OPTION_PARSER] ${_configName} -> option env="${menu.optionEnvVar}"`);
+
+                        optionEnvDefaultIndex = (menu.defaults ?? []).length;
                     }
                 } else if (optionContent === 'defconfig_list') {
                     menu.optionDefconfigList = true;
-                    Logger.debugParser(`[OPTION_PARSER] ${_configName} marked as defconfig_list`);
                 } else if (optionContent === 'modules') {
                     menu.optionModules = true;
-                    Logger.debugParser(`[OPTION_PARSER] ${_configName} marked as modules symbol`);
+                } else if (optionContent === 'allnoconfig_y') {
+                    menu.optionAllnoconfigY = true;
                 }
                 i++;
                 continue;
             }
 
-            // Parse select statements
-            if (line.startsWith('select ')) {
-                // 支持：select TARGET [if COND]
-                const raw = line.substring(7).trim();
-                let selectTarget = raw;
-                let cond: string | undefined;
-                const ifIdx = raw.indexOf(' if ');
-                if (ifIdx > -1) {
-                    selectTarget = raw.substring(0, ifIdx).trim();
-                    cond = raw.substring(ifIdx + 4).trim();
-                }
-                if (!menu.select) {
-                    menu.select = [];
-                }
-                menu.select.push(selectTarget);
-                if (cond) {
-                    if (!menu.selectConditions) menu.selectConditions = {};
-                    menu.selectConditions[selectTarget] = cond;
-                }
-                if (!node.item) {
-                    Logger.error(`[SELECT_PARSE] ERROR: node.item is null for ${_configName}`);
-                }
-            }
-
-            if (line.startsWith('imply ')) {
-                const raw = line.substring(6).trim();
-                let target = raw;
-                let cond: string | undefined;
-                const ifIdx = raw.indexOf(' if ');
-                if (ifIdx > -1) {
-                    target = raw.substring(0, ifIdx).trim();
-                    cond = raw.substring(ifIdx + 4).trim();
-                }
-                if (!menu.implies) {
-                    menu.implies = [];
-                }
-                menu.implies.push(target);
-                if (cond) {
-                    if (!menu.implyConditions) {
-                        menu.implyConditions = {};
+            if (keyword === 'select') {
+                const { value: selectTarget, condition } = splitConditionalArgument(this.expandConditionText(argumentText));
+                if (selectTarget) {
+                    if (!menu.select) {
+                        menu.select = [];
                     }
-                    menu.implyConditions[target] = cond;
-                }
-                Logger.debugParser(`[IMPLY_PARSER] ${_configName} implies ${target}${cond ? ` if ${cond}` : ''}`);
-                i++;
-                continue;
-            }
-
-            // Parse range
-            if (line.startsWith('range ')) {
-                const rangeMatch = line.match(/range\s+(\d+)\s+(\d+)/);
-                if (rangeMatch) {
-                    menu.range = [parseInt(rangeMatch[1]), parseInt(rangeMatch[2])];
-                }
-            }
-            
-            // Parse help text
-            if (line.startsWith('help') || line.startsWith('---help---')) {
-                const helpLines: string[] = [];
-                i++;
-                
-                // Find the first non-blank line to determine base indentation
-                let baseIndent = -1;
-                while (i < lines.length) {
-                    const helpLine = lines[i];
-                    if (helpLine.trim()) {
-                        // Found non-blank line, measure its indentation
-                        baseIndent = helpLine.length - helpLine.trimStart().length;
-                        helpLines.push(helpLine);
-                        i++;
-                        break;
+                    if (!selectTargetSet) {
+                        selectTargetSet = new Set(menu.select);
                     }
-                    // Skip blank lines at the start of help
-                    i++;
-                }
-                
-                // If we found a base indentation, continue reading help text
-                if (baseIndent >= 0) {
-                    while (i < lines.length) {
-                        const helpLine = lines[i];
-                        // Empty lines are part of help text
-                        if (!helpLine.trim()) {
-                            helpLines.push(helpLine);
-                            i++;
-                            continue;
+                    if (!selectTargetSet.has(selectTarget)) {
+                        selectTargetSet.add(selectTarget);
+                        menu.select.push(selectTarget);
+                    }
+                    if (!condition) {
+                        if (!unconditionalSelectTargets) {
+                            unconditionalSelectTargets = new Set<string>();
                         }
-                        // Check indentation level
-                        const currentIndent = helpLine.length - helpLine.trimStart().length;
-                        if (currentIndent < baseIndent) {
-                            // Less indented line found - end of help text
-                            break;
+                        unconditionalSelectTargets.add(selectTarget);
+                        if (menu.selectConditions) {
+                            delete menu.selectConditions[selectTarget];
                         }
-                        helpLines.push(helpLine);
-                        i++;
+                    } else if (!unconditionalSelectTargets?.has(selectTarget)) {
+                        if (!menu.selectConditions) {
+                            menu.selectConditions = {};
+                        }
+                        const existing = menu.selectConditions[selectTarget];
+                        menu.selectConditions[selectTarget] = existing
+                            ? `(${existing}) || (${condition})`
+                            : condition;
                     }
                 }
-                
-                menu.help = formatHelpText(helpLines.join('\n').trim());
-                // Don't increment i here - we want to process the less-indented line next
+                i++;
                 continue;
             }
-            
+
+            if (keyword === 'imply') {
+                const { value: target, condition } = splitConditionalArgument(this.expandConditionText(argumentText));
+                if (target) {
+                    if (!menu.implies) {
+                        menu.implies = [];
+                    }
+                    if (!implyTargetSet) {
+                        implyTargetSet = new Set(menu.implies);
+                    }
+                    if (!implyTargetSet.has(target)) {
+                        implyTargetSet.add(target);
+                        menu.implies.push(target);
+                    }
+                    if (!condition) {
+                        if (!unconditionalImplyTargets) {
+                            unconditionalImplyTargets = new Set<string>();
+                        }
+                        unconditionalImplyTargets.add(target);
+                        if (menu.implyConditions) {
+                            delete menu.implyConditions[target];
+                        }
+                    } else if (!unconditionalImplyTargets?.has(target)) {
+                        if (!menu.implyConditions) {
+                            menu.implyConditions = {};
+                        }
+                        const existing = menu.implyConditions[target];
+                        menu.implyConditions[target] = existing
+                            ? `(${existing}) || (${condition})`
+                            : condition;
+                    }
+                }
+                i++;
+                continue;
+            }
+
+            if (keyword === 'range') {
+
+                const parsedRange = parseRangeLine(this.expandConditionText(line), _configName);
+                if (parsedRange) {
+                    if (!pendingRanges) {
+                        pendingRanges = [];
+                    }
+                    pendingRanges.push(parsedRange);
+                }
+                i++;
+                continue;
+            }
+
+            if (HELP_KEYWORDS.has(keyword)) {
+                const { help, next } = this.readHelpText(lines, i, currentFile);
+                menu.help = help;
+
+                i = next;
+                continue;
+            }
+
+            if (this.tryApplyAssignment(line)) {
+                i++;
+                continue;
+            }
+
             i++;
         }
-        
-        // Set visibility
+
+        if (pendingRanges) {
+            for (const parsedRange of pendingRanges) {
+                const bounds = resolveRangeBounds(parsedRange, menu.type, _configName);
+                if (!menu.ranges) {
+                    menu.ranges = [];
+                }
+                if (!bounds) {
+
+                    menu.ranges.push({
+                        low: '',
+                        high: '',
+                        condition: parsedRange.condition,
+                        lowToken: parsedRange.lowToken,
+                        highToken: parsedRange.highToken,
+                    });
+                    continue;
+                }
+                menu.range = [bounds.low, bounds.high];
+
+                menu.ranges.push({
+                    low: bounds.low,
+                    high: bounds.high,
+                    condition: parsedRange.condition,
+                    lowToken: parsedRange.lowToken,
+                    highToken: parsedRange.highToken,
+                });
+            }
+        }
+
         menu.hasPrompt = hasPrompt;
         if (node.dep && !menu.dependsOn) {
             menu.dependsOn = node.dep;
         }
-        // For menuconfig nodes, they should always be visible as they are menu items
-        // For regular config nodes, visibility depends on having a prompt
+
         menu.isVisible = isMenuconfig ? true : hasPrompt;
-        
+
+        if (menu.optionEnvVar) {
+            const envValue = this.env[menu.optionEnvVar];
+            if (envValue !== undefined) {
+                if (!menu.defaults) {
+                    menu.defaults = [];
+                }
+                const insertAt = optionEnvDefaultIndex ?? menu.defaults.length;
+                menu.defaults.splice(Math.min(insertAt, menu.defaults.length), 0, { value: envValue });
+            }
+        }
+
         node.nextIndex = i;
+
+        node.is_configdefault = isConfigDefault;
+        if (isConfigDefault) {
+            this.hasConfigDefault = true;
+            if (menu.defaults) {
+                node.configdefaults = menu.defaults.map((d) => ({ ...d }));
+            }
+        }
         return node;
     }
 
-    /**
-     * Parse a comment entry.
-     * Supports:
-     *   comment "text" [if CONDITION]
-     *   depends on CONDITION
-     */
-    private async parseComment(lines: string[], startIndex: number, currentFile: string): Promise<MenuNode | null> {
-        const firstLine = lines[startIndex].trim();
-        if (!firstLine.startsWith("comment ")) {
+    private async parseComment(
+        lines: string[],
+        startIndex: number,
+        currentFile: string,
+        argument: string
+    ): Promise<MenuNode | null> {
+        if (!argument) {
+            Logger.warn(
+                `[COMMENT_PARSER] ${currentFile}:${startIndex + 1}: 'comment' without a text, entry ignored`
+            );
             return null;
         }
 
-        const title = this.extractQuotedString(firstLine.substring("comment ".length));
+        const prompt = parsePromptArgument(argument, this.expandPromptText, this.expandConditionText);
+        if (!prompt) {
+            Logger.warn(
+                `[COMMENT_PARSER] ${currentFile}:${startIndex + 1}: 'comment' requires a quoted text, entry ignored`
+            );
+            return null;
+        }
+        const title = prompt.text;
 
         const node = new MenuNode();
         node.node_type = "comment";
@@ -798,15 +1232,7 @@ export class KconfigParser {
         });
         node.item = menu;
 
-        const firstQuote = firstLine.indexOf('"');
-        const secondQuote = firstLine.indexOf('"', firstQuote + 1);
-        let promptCond = "y";
-        if (secondQuote !== -1) {
-            const after = firstLine.substring(secondQuote + 1).trim();
-            if (after.startsWith("if ")) {
-                promptCond = after.substring(3).trim();
-            }
-        }
+        const promptCond = prompt.condition;
         node.prompt = [title, promptCond];
         if (promptCond !== "y") {
             node.dep = promptCond;
@@ -822,33 +1248,34 @@ export class KconfigParser {
                 continue;
             }
 
-            if (
-                line.match(/^(config|menuconfig|menu|if|comment)\s/) ||
-                line === "choice" ||
-                line.startsWith("choice ") ||
-                line.startsWith("source ") ||
-                line.startsWith("rsource ") ||
-                line.startsWith("osource ") ||
-                line.startsWith("orsource ")
-            ) {
+            const keyword = kconfigCommandKeyword(line);
+            if (keyword === null) {
+                i++;
+                continue;
+            }
+
+            if (BLOCK_CONSTRUCT_KEYWORDS.has(keyword) || END_KEYWORDS.has(keyword)) {
                 break;
             }
 
-            if (
-                line === "endif" ||
-                line === "endmenu" ||
-                line === "endchoice" ||
-                line.startsWith("endif ") ||
-                line.startsWith("endmenu ") ||
-                line.startsWith("endchoice ")
-            ) {
-                break;
+            if (keyword === "depends") {
+                const dep = parseDependsOnArgument(this.expandConditionText(commandArgument(line, keyword)));
+                if (dep) {
+                    node.dep = this.andExpr(node.dep, dep) ?? dep;
+                    menu.dependsOn = node.dep || "";
+                }
+                i++;
+                continue;
             }
 
-            if (line.startsWith("depends on ")) {
-                const dep = line.substring("depends on ".length).trim();
-                node.dep = this.andExpr(node.dep, dep) ?? dep;
-                menu.dependsOn = node.dep || "";
+            if (HELP_KEYWORDS.has(keyword)) {
+                const { help, next } = this.readHelpText(lines, i, currentFile);
+                menu.help = help;
+                i = next;
+                continue;
+            }
+
+            if (this.tryApplyAssignment(line)) {
                 i++;
                 continue;
             }
@@ -860,216 +1287,245 @@ export class KconfigParser {
         return node;
     }
 
-    /**
-     * Parse a choice block
-     */
-    private async parseChoice(lines: string[], startIndex: number, currentFile: string, choiceName?: string | null): Promise<MenuNode | null> {
+    private async parseChoice(
+        lines: string[],
+        startIndex: number,
+        currentFile: string,
+        choiceName?: string | null,
+        depth: number = 0
+    ): Promise<MenuNode | null> {
         const node = new MenuNode();
         node.node_type = 'choice';
         node.is_menuconfig = true; // Choices act like menuconfigs
         node.filename = currentFile;
         node.linenr = startIndex + 1;
-        
-        // Create associated Menu object
-        // Use the provided choice name if available, otherwise generate one
+
         const menu: Menu = this.createMenu({
             name: choiceName || `choice_${this.currentId++}`,
             title: 'Choice', // Default title, will be updated if prompt is found
             type: menuType.choice,
             isMenuconfig: true,
         });
-        
-        // Debug logging for choice parsing
-////console.log('[CHOICE_PARSER_DEBUG] ========================================');
-////console.log('[CHOICE_PARSER_DEBUG] Found choice at line', startIndex + 1, 'in file:', currentFile);
-////console.log('[CHOICE_PARSER_DEBUG] Choice name:', choiceName || '(anonymous)');
-////console.log('[CHOICE_PARSER_DEBUG] Menu name:', menu.name);
-////console.log('[CHOICE_PARSER_DEBUG] Menu type:', menu.type);
-////console.log('[CHOICE_PARSER_DEBUG] isMenuconfig:', menu.isMenuconfig);
-////console.log('[CHOICE_PARSER_DEBUG] ========================================');
-        
+
         node.item = menu;
-        
-        // Parse choice block
+
         let i = startIndex + 1;
         let hasPrompt = false;
-        
+
         while (i < lines.length) {
             const line = lines[i].trim();
-            
-            if (line === 'endchoice') {
-                node.nextIndex = i + 1;
-                break;
-            }
-            
+
             if (!line || line.startsWith('#')) {
                 i++;
                 continue;
             }
-            
-            // Parse prompt
-            if (line.startsWith('prompt ')) {
-                const promptMatch = line.match(/prompt\s+"([^"]+)"/);
-                if (promptMatch) {
-////console.log(`[CHOICE_PARSER_DEBUG] Found prompt: "${promptMatch[1]}"`);
-                    menu.title = promptMatch[1];
-                    // 解析 prompt 行上的 if 条件
-                    const firstQuote = line.indexOf('"');
-                    const secondQuote = line.indexOf('"', firstQuote + 1);
-                    let cond = 'y';
-                    if (secondQuote !== -1) {
-                        const after = line.substring(secondQuote + 1).trim();
-                        if (after.startsWith('if ')) {
-                            cond = after.substring(3).trim();
-                        }
-                    }
-                    node.prompt = [promptMatch[1], cond];
+
+            const keyword = kconfigCommandKeyword(line);
+            if (keyword === null) {
+                i++;
+                continue;
+            }
+
+            if (BLOCK_CONSTRUCT_KEYWORDS.has(keyword) || END_KEYWORDS.has(keyword)) {
+                break;
+            }
+
+            const argument = commandArgument(line, keyword);
+
+            if (keyword === 'prompt') {
+                const prompt = parsePromptArgument(argument, this.expandPromptText, this.expandConditionText);
+                if (prompt) {
+                    menu.title = prompt.text;
+                    node.prompt = [prompt.text, prompt.condition];
                     hasPrompt = true;
                 }
                 i++;
                 continue;
             }
-            // Parse depends on
-            if (line.startsWith('depends on ')) {
-                const dep = line.substring('depends on '.length).trim();
-                node.dep = this.andExpr(node.dep, dep) ?? dep;
-                menu.dependsOn = node.dep || '';
+
+            if (TYPE_KEYWORD_TO_TYPE[keyword] !== undefined) {
+                const prompt = argument ? parsePromptArgument(argument, this.expandPromptText, this.expandConditionText) : null;
+                if (prompt) {
+                    menu.title = prompt.text;
+                    node.prompt = [prompt.text, prompt.condition];
+                    hasPrompt = true;
+                }
+
+                const declared = TYPE_KEYWORD_TO_TYPE[keyword];
+                if (declared === menuType.bool || declared === menuType.tristate) {
+                    menu.choiceType = declared;
+                }
                 i++;
                 continue;
             }
 
-            // Parse default (support "default VALUE [if CONDITION]")
-            if (line.startsWith('default ')) {
-                const defaultLine = line.substring(8).trim();
-                const ifIndex = defaultLine.indexOf(' if ');
-                let defaultValue: string;
-                let condition: string | undefined;
-
-                if (ifIndex > -1) {
-                    defaultValue = defaultLine.substring(0, ifIndex).trim();
-                    condition = defaultLine.substring(ifIndex + 4).trim();
-                } else {
-                    defaultValue = defaultLine.trim();
+            if (keyword === 'depends') {
+                const dep = parseDependsOnArgument(this.expandConditionText(argument));
+                if (dep) {
+                    node.dep = this.andExpr(node.dep, dep) ?? dep;
+                    menu.dependsOn = node.dep || '';
                 }
-
-                // 收集 choice 的默认值列表，保留顺序（与 Kconfig 语义一致，后匹配覆盖先匹配）
-                if (!menu.defaults) {
-                    menu.defaults = [];
-                }
-                menu.defaults.push({ value: defaultValue, condition });
-
-                // 不在解析阶段确定最终默认值，交由可见性管理器按语义（最后一个命中的 default 生效）评估
-
                 i++;
                 continue;
             }
-            
-            // Parse choice options (config items within choice)
-            if (line.startsWith('config ')) {
-                const optionNode = await this.parseConfig(lines, i, currentFile);
-                if (optionNode) {
-                    node.addChild(optionNode);
-                    i = optionNode.nextIndex || i + 1;
-                } else {
-                    i++;
+
+            if (keyword === 'default') {
+                const { value, condition } = splitConditionalArgument(this.expandConditionText(argument));
+                if (value) {
+
+                    if (!menu.defaults) {
+                        menu.defaults = [];
+                    }
+
+                    menu.defaults.push({ value: this.expandDefaultValue(value), condition });
                 }
+                i++;
                 continue;
             }
 
-            if (line.startsWith('comment ')) {
-                const commentNode = await this.parseComment(lines, i, currentFile);
-                if (commentNode) {
-                    node.addChild(commentNode);
-                    i = commentNode.nextIndex || i + 1;
-                } else {
-                    i++;
-                }
+            if (HELP_KEYWORDS.has(keyword)) {
+                const { help, next } = this.readHelpText(lines, i, currentFile);
+                menu.help = help;
+                i = next;
                 continue;
             }
-            
+
+            if (keyword === 'optional') {
+                menu.isOptional = true;
+                i++;
+                continue;
+            }
+
+            if (this.tryApplyAssignment(line)) {
+                i++;
+                continue;
+            }
+
             i++;
         }
-        
+
+        node.nextIndex = await this.parseLines(lines, node, currentFile, i, 'endchoice', depth);
+
         if (node.dep) {
             menu.dependsOn = node.dep;
         }
 
         menu.hasPrompt = hasPrompt;
-        // Choice blocks should always be visible as they are selection elements
+
         menu.isVisible = true;
-        
-        // Final debug logging
-////console.log('[CHOICE_PARSER_DEBUG] Final choice state:');
-////console.log(`[CHOICE_PARSER_DEBUG]   - name: "${menu.name}"`);
-////console.log(`[CHOICE_PARSER_DEBUG]   - title: "${menu.title}"`);
-////console.log(`[CHOICE_PARSER_DEBUG]   - hasPrompt: ${menu.hasPrompt}`);
-////console.log(`[CHOICE_PARSER_DEBUG]   - isVisible: ${menu.isVisible}`);
-////console.log(`[CHOICE_PARSER_DEBUG]   - isMenuconfig: ${menu.isMenuconfig}`);
-////console.log(`[CHOICE_PARSER_DEBUG]   - type: ${menu.type}`);
-////console.log('[CHOICE_PARSER_DEBUG] ========================================');
-        
+
+        if (!menu.choiceType && node.list) {
+            const queue: MenuNode[] = [node.list];
+            let cursor = 0;
+            let inherited: menuType.bool | menuType.tristate | undefined;
+            while (cursor < queue.length) {
+                const current = queue[cursor++];
+                if (current.item && (current.item as Menu).type === menuType.choice) {
+                    continue; // 不跨进嵌套 choice
+                }
+                const candidate = current.item as Menu | undefined;
+                if (candidate && (candidate.type === menuType.bool || candidate.type === menuType.tristate)) {
+                    inherited = candidate.type;
+                    break;
+                }
+                if (current.list) {
+                    queue.push(current.list);
+                }
+                if (current.next) {
+                    queue.push(current.next);
+                }
+            }
+            if (inherited) {
+                menu.choiceType = inherited;
+            }
+        }
+
         return node;
     }
 
-    // 注意：if 节点仅用于依赖传播，不应引入额外缩进层级。
+    private flatten(root: MenuNode): void {
 
-    /**
-     * Flatten nodes without prompts (structural flattening).
-     * This matches Kconfiglib's _flatten function.
-     */
-    private flatten(node: MenuNode): void {
-        // Use two-pass approach to avoid modifying the list while traversing
-        const nodesToFlatten: MenuNode[] = [];
-        
-        // First pass: Recursively process all children and collect nodes to flatten
-        let current = node.list;
-        while (current) {
-            // Recursively flatten children first
-            if (current.list) {
-                this.flatten(current);
+        const stack: Array<{ node: MenuNode; expanded: boolean }> = [{ node: root, expanded: false }];
+
+        while (stack.length > 0) {
+            const frame = stack.pop();
+            if (!frame) {
+                continue;
             }
-            
-            // Collect nodes that need flattening
-            if (current.shouldFlatten()) {
-                nodesToFlatten.push(current);
+            const { node, expanded } = frame;
+            if (!node.list) {
+                continue;
             }
-            
-            current = current.next;
-        }
-        
-        // Second pass: Flatten the collected nodes
-        for (const nodeToFlatten of nodesToFlatten) {
-            this.flattenNode(nodeToFlatten);
+
+            if (!expanded) {
+                stack.push({ node, expanded: true });
+                const childrenWithList: MenuNode[] = [];
+                let current: MenuNode | null = node.list;
+                while (current) {
+                    if (current.list) {
+                        childrenWithList.push(current);
+                    }
+                    current = current.next;
+                }
+                for (let i = childrenWithList.length - 1; i >= 0; i -= 1) {
+                    stack.push({ node: childrenWithList[i], expanded: false });
+                }
+                continue;
+            }
+
+            let prev: MenuNode | null = null;
+            let current: MenuNode | null = node.list;
+            let flattenedAny = false;
+            while (current) {
+                const nextSibling: MenuNode | null = current.next;
+
+                if (current.isIfNode() && current.list) {
+                    const lastChild = this.flattenNode(current, prev);
+                    if (lastChild) {
+                        prev = lastChild;
+                        flattenedAny = true;
+                    } else {
+                        prev = current;
+                    }
+                } else if (current.isIfNode()) {
+
+                    if (prev) {
+                        prev.next = nextSibling;
+                    } else {
+                        node.list = nextSibling;
+                    }
+                    current.next = null;
+                    flattenedAny = true;
+                } else {
+                    prev = current;
+                }
+                current = nextSibling;
+            }
+            if (flattenedAny) {
+                node.invalidateChildTail();
+            }
         }
     }
-    
-    /**
-     * Flatten a single node by promoting its children to the parent level.
-     * Updates dependencies and reconnects the node chain.
-     * IMPORTANT: Preserves if block indentation levels for correct display.
-     */
-    private flattenNode(nodeToFlatten: MenuNode): void {
+
+    private flattenNode(nodeToFlatten: MenuNode, prevSibling?: MenuNode | null): MenuNode | null {
         if (!nodeToFlatten.list || !nodeToFlatten.parent) {
-            return;
+            return null;
         }
 
         const parent = nodeToFlatten.parent;
         const firstChild = nodeToFlatten.list;
 
-        // Update all children
         let child: MenuNode | null = firstChild;
         let lastChild: MenuNode = firstChild;
         while (child) {
-            // Update parent pointer
+
             child.parent = parent;
 
-            // Handle dependency merging based on the type of node being flattened
             if (nodeToFlatten.dep) {
                 if (nodeToFlatten.isIfNode()) {
-                    // If 节点：仅传播依赖，不产生额外缩进
-                    // Store if dependency separately
+
                     if (child.if_dep) {
-                        // Merge with existing if_dep
+
                         if (child.if_dep.includes('||') || nodeToFlatten.dep.includes('||')) {
                             child.if_dep = `(${child.if_dep}) && (${nodeToFlatten.dep})`;
                         } else {
@@ -1079,25 +1535,16 @@ export class KconfigParser {
                         child.if_dep = nodeToFlatten.dep;
                     }
 
-                    // Also update general dep for visibility calculations
-                    if (child.dep) {
-                        if (child.dep.includes('||') || nodeToFlatten.dep.includes('||')) {
-                            child.dep = `(${child.dep}) && (${nodeToFlatten.dep})`;
-                        } else {
-                            child.dep = `${child.dep} && ${nodeToFlatten.dep}`;
-                        }
-                    } else {
+                    if (!child.dep) {
                         child.dep = nodeToFlatten.dep;
+                        if (child.item) {
+                            child.item.dependsOn = child.dep;
+                        }
                     }
-
-                    // 不递归增加任何 if 缩进层级
                 } else {
-                    // Non-if node flattening (rare case)
-                    Logger.debugParser(`[FLATTEN_NON_IF] Flattening non-if node, merging dep: ${nodeToFlatten.dep}`);
 
-                    // Merge dependency conditions normally
                     if (child.dep) {
-                        // Only add parentheses when necessary (e.g., when there are OR operations)
+
                         if (child.dep.includes('||') || nodeToFlatten.dep.includes('||')) {
                             child.dep = `(${child.dep}) && (${nodeToFlatten.dep})`;
                         } else {
@@ -1108,10 +1555,10 @@ export class KconfigParser {
                     }
                 }
 
-                // Update Menu object's dependsOn
-                if (child.item) {
-                    child.item.dependsOn = child.dep;
-                    Logger.debugParser(`[FLATTEN] Updated menu "${child.item.title || child.item.name}" dependsOn to: ${child.dep}`);
+                if (!nodeToFlatten.isIfNode() && child.item) {
+                    const childItem = child.item;
+                    const childDep = child.dep;
+                    childItem.dependsOn = childDep;
                 }
             }
 
@@ -1119,12 +1566,17 @@ export class KconfigParser {
             child = child.next;
         }
 
-        // Reconnect the node chain
-        if (parent.list === nodeToFlatten) {
-            // nodeToFlatten is the first child of parent
+        if (prevSibling !== undefined) {
+            if (prevSibling === null) {
+                parent.list = firstChild;
+            } else {
+                prevSibling.next = firstChild;
+            }
+        } else if (parent.list === nodeToFlatten) {
+
             parent.list = firstChild;
         } else {
-            // Find the previous sibling
+
             let prev = parent.list;
             while (prev && prev.next !== nodeToFlatten) {
                 prev = prev.next;
@@ -1133,74 +1585,132 @@ export class KconfigParser {
                 prev.next = firstChild;
             }
         }
-        
-        // Connect the last child to nodeToFlatten's next sibling
+
         lastChild.next = nodeToFlatten.next;
-        
-        // Clear the flattened node
+
         nodeToFlatten.list = null;
         nodeToFlatten.next = null;
+
+        if (prevSibling === undefined) {
+            parent.invalidateChildTail();
+        }
+        nodeToFlatten.invalidateChildTail();
+        return lastChild;
     }
 
-    /**
-     * Remove if nodes after flattening.
-     * This matches Kconfiglib's _remove_ifs function.
-     */
-    private removeIfs(node: MenuNode): void {
-        // First, recursively process children
-        let current = node.list;
-        while (current) {
-            if (current.list) {
-                this.removeIfs(current);
-            }
-            current = current.next;
+    private mergeConfigDefaults(root: MenuNode): void {
+        if (!this.hasConfigDefault) {
+            return;
         }
-        
-        // Now remove if nodes from this level
-        let prev: MenuNode | null = null;
-        current = node.list;
-        
-        while (current) {
-            const next = current.next;
-            
-            if (current.isIfNode()) {
-                // Remove this if node from the chain
-                if (prev) {
-                    prev.next = next;
-                } else {
-                    node.list = next;
+
+        const definitions = new Map<string, MenuNode>();
+        const pending: MenuNode[] = [];
+
+        const collect = (node: MenuNode): void => {
+            let child = node.list;
+            while (child) {
+                const next = child.next;
+                const name = child.item?.name;
+                if (child.is_configdefault) {
+                    pending.push(child);
+                } else if (name && !definitions.has(name)) {
+                    definitions.set(name, child);
                 }
-            } else {
-                prev = current;
+                collect(child);
+                child = next;
             }
-            
-            current = next;
+        };
+        collect(root);
+
+        if (pending.length === 0) {
+            return;
+        }
+
+        const toDetach = new Set<MenuNode>();
+        for (const node of pending) {
+            const name = node.item?.name;
+            if (!name || !node.configdefaults || node.configdefaults.length === 0) {
+                toDetach.add(node);
+                continue;
+            }
+            let target = definitions.get(name);
+            if (!target || !target.item) {
+                target = node;
+                node.is_configdefault = false;
+                node.node_type = 'config';
+                node.is_menuconfig = false;
+                if (node.item) {
+                    node.item.hasPrompt = false;
+                    node.item.isMenuconfig = false;
+                }
+                definitions.set(name, node);
+                continue;
+            }
+            if (!target.item.defaults) {
+                target.item.defaults = [];
+            }
+            const inheritedDep = node.dep || undefined;
+            for (const def of node.configdefaults) {
+                target.item.defaults.push({
+                    ...def,
+                    condition: this.andExpr(def.condition, inheritedDep) || undefined,
+                });
+            }
+            toDetach.add(node);
+        }
+
+        if (toDetach.size > 0) {
+            const affectedParents = new Set<MenuNode>();
+            for (const node of toDetach) {
+                if (node.parent) {
+                    affectedParents.add(node.parent);
+                }
+            }
+            for (const parent of affectedParents) {
+                if (!parent.list) {
+                    continue;
+                }
+                let prev: MenuNode | null = null;
+                let child: MenuNode | null = parent.list;
+                let detached = false;
+                while (child) {
+                    const next: MenuNode | null = child.next;
+                    if (toDetach.has(child)) {
+                        if (prev) {
+                            prev.next = next;
+                        } else {
+                            parent.list = next;
+                        }
+                        child.next = null;
+                        detached = true;
+                    } else {
+                        prev = child;
+                    }
+                    child = next;
+                }
+                if (detached) {
+                    parent.invalidateChildTail();
+                }
+            }
         }
     }
 
-    /**
-     * Propagate menu-level 'visible if' and 'depends on' to children.
-     * - 'visible if' only influences prompts of symbols/choices (AND in)
-     * - 'depends on' is propagated to child.dep and also AND into child prompts
-     * This mirrors Kconfiglib's _propagate_deps + visible_if propagation.
-     */
     private propagateMenuConditions(root: MenuNode): void {
         const rec = (node: MenuNode, inheritedVisible?: string | null): void => {
-            // Accumulate visible-if from parent menus
+
             const curVisible = this.andExpr(inheritedVisible || undefined, node.node_type === 'menu' ? node.visibility || undefined : undefined);
 
             let child = node.list;
             while (child) {
-                // Propagate 'depends on' from parent menu to child dep
-                if (node.node_type === 'menu' && node.dep) {
+
+                if (node.dep) {
                     child.dep = this.andExpr(child.dep || undefined, node.dep) || child.dep || node.dep;
                 }
 
                 const promptCond = child.prompt ? (child.prompt[1] || 'y') : 'y';
                 const menuVisible = child.node_type === 'menu' ? child.visibility || undefined : undefined;
-                const inheritedVisible = curVisible || undefined;
 
-                let combinedCondition = this.andExpr(promptCond, inheritedVisible);
+                let combinedCondition = this.andExpr(promptCond, curVisible || undefined);
                 combinedCondition = this.andExpr(combinedCondition || undefined, menuVisible);
                 combinedCondition = this.andExpr(combinedCondition || undefined, child.dep || undefined);
 
@@ -1209,14 +1719,16 @@ export class KconfigParser {
                 }
 
                 if (child.item) {
-                    if (combinedCondition) {
-                        child.item.dependsOn = combinedCondition;
-                    } else if (!child.item.dependsOn) {
-                        child.item.dependsOn = '';
+
+                    child.item.dependsOn = child.dep || '';
+                    child.item.promptCondition = combinedCondition || '';
+
+                    if (child.node_type === 'menu') {
+                        child.item.visibility = child.visibility || '';
                     }
                 }
 
-                const nextInherited = combinedCondition || curVisible || null;
+                const nextInherited = curVisible || null;
                 if (child.list) rec(child, nextInherited);
                 child = child.next as MenuNode | null;
             }
@@ -1225,206 +1737,262 @@ export class KconfigParser {
         rec(root, null);
     }
 
-    /**
-     * Helper: AND two expressions with safe parentheses when needed.
-     */
     private andExpr(a?: string | null, b?: string | null): string | null {
-        const norm = (s?: string | null) => (s && s.trim().length > 0 ? s.trim() : null);
-        const A = norm(a);
-        const B = norm(b);
-        if (!A) return B;
-        if (!B) return A;
-        const wrap = (s: string) => (s.includes('||') ? `(${s})` : s);
-        return `${wrap(A)} && ${wrap(B)}`;
+        const A = normalizeExprToken(a);
+        const B = normalizeExprToken(b);
+        if (!A || A === 'y') return B;
+        if (!B || B === 'y') return A;
+        return `${wrapOrExpr(A)} && ${wrapOrExpr(B)}`;
     }
 
-    /**
-     * Create implicit submenus based on dependencies.
-     * This matches Kconfiglib's implicit menu creation logic.
-     * IMPORTANT: Only processes CONSECUTIVE nodes that depend on the current node.
-     * This preserves the original file order (matching kconfiglib.py:_finalize_node).
-     *
-     * ENHANCED: Special handling for menuconfig nodes to ensure proper indentation
-     * of dependent config items (e.g., items from "if MENUCONFIG" blocks).
-     */
-    private createImplicitMenus(node: MenuNode): void {
-        Logger.debugParser(`[IMPLICIT_MENU] Processing node: ${node.toString()}`);
+    private createImplicitMenus(root: MenuNode): void {
 
-        // Process each child of this node
-        let child = node.list;
-        while (child) {
-            // For each child, check if consecutive following siblings should become its children
-            // This matches kconfiglib.py line 3587-3600
-            if (child.item && child.item.name) {
-                let cur = child;
-                const dependencyOwners = new Set<string>();
-                if (child.item && child.item.name) {
-                    dependencyOwners.add(child.item.name);
-                }
+        const nodeDepSymbolsCache = new Map<MenuNode, ReadonlySet<string> | null>();
+        const getNodeDepSymbols = (target: MenuNode): ReadonlySet<string> | null => {
+            const cached = nodeDepSymbolsCache.get(target);
+            if (cached !== undefined) {
+                return cached;
+            }
+            const dependency = target.isIfNode()
+                ? (target.dep || null)
+                : this.implicitMenuDependencyOf(target);
+            const symbols = dependency ? this.getDependencySymbols(dependency) : null;
+            nodeDepSymbolsCache.set(target, symbols);
+            return symbols;
+        };
 
-                // Check consecutive nodes that immediately follow
-                while (cur.next) {
-                    const nextNode = cur.next;
+        const stack: MenuNode[] = [root];
+        while (stack.length > 0) {
+            const node = stack.pop();
+            if (!node) {
+                continue;
+            }
 
-                    // Get the dependency to check
-                    // Priority: prompt condition > general dep > explicit dep
-                    let dependency: string | null = null;
-                    if (nextNode.prompt) {
-                        const promptCond = nextNode.prompt[1];
-                        if (promptCond && promptCond !== 'y') {
-                            dependency = promptCond;
-                        }
-                    }
-                    if (!dependency) {
-                        dependency = nextNode.dep || nextNode.explicit_dep || null;
-                    }
+            this.nestPredecessorChainIfNeeded(node, getNodeDepSymbols);
 
-                    let shouldBecomeChild = false;
-                    if (dependency && dependencyOwners.size > 0) {
-                        try {
-                            const cacheKey = dependency.trim();
-                            let expr = this.dependencyExprCache.get(cacheKey);
-                            if (!expr) {
-                                expr = this.exprParser.parse(cacheKey);
-                                this.dependencyExprCache.set(cacheKey, expr);
+            let child = node.list;
+            while (child) {
+
+                if (
+                    child.item &&
+                    child.item.name &&
+                    child.node_type !== 'choice' &&
+                    child.node_type !== 'menu'
+                ) {
+                    let cur = child;
+                    const primaryOwner = child.item.name;
+                    let dependencyOwners: Set<string> | undefined;
+
+                    while (cur.next) {
+                        const nextNode = cur.next;
+
+                        let shouldBecomeChild = false;
+                        const symbols = getNodeDepSymbols(nextNode);
+                        if (symbols) {
+                            if (dependencyOwners) {
+                                for (const symbol of symbols) {
+                                    if (dependencyOwners.has(symbol)) {
+                                        shouldBecomeChild = true;
+                                        break;
+                                    }
+                                }
+                            } else if (symbols.has(primaryOwner)) {
+                                shouldBecomeChild = true;
                             }
-                            for (const owner of dependencyOwners) {
-                                if (this.exprParser.exprDependsOn(expr, owner)) {
-                                    shouldBecomeChild = true;
-                                    break;
+                        }
+
+                        if (shouldBecomeChild) {
+                            if (nextNode.item && nextNode.item.name && nextNode.item.name !== primaryOwner) {
+                                if (!dependencyOwners) {
+                                    dependencyOwners = new Set<string>([primaryOwner, nextNode.item.name]);
+                                } else {
+                                    dependencyOwners.add(nextNode.item.name);
                                 }
                             }
-                        } catch (error) {
-                            Logger.warn(`[IMPLICIT_MENU] Failed to parse dependency expression "${dependency}": ${error}`);
+                            cur = nextNode; // Move to next to continue checking
+                        } else {
+
+                            break;
                         }
                     }
 
-                    if (shouldBecomeChild) {
-                        if (nextNode.item && nextNode.item.name) {
-                            dependencyOwners.add(nextNode.item.name);
+                    if (cur !== child) {
+
+                        const firstDependent = child.next;
+                        const lastDependent = cur;
+                        const afterLast = cur.next;
+
+                        let temp = firstDependent;
+                        while (temp) {
+                            temp.parent = child;
+                            if (temp === lastDependent) break;
+                            temp = temp.next;
                         }
-                        cur = nextNode; // Move to next to continue checking
-                    } else {
-                        // Not dependent on current block, stop checking
-                        break;
+
+                        child.next = afterLast;
+
+                        child.list = firstDependent;
+                        lastDependent!.next = null;
+
+                        node.invalidateChildTail();
+                        child.invalidateChildTail();
                     }
                 }
 
-                // If we found consecutive dependent nodes, move them under child
-                if (cur !== child) {
-                    // Move nodes from child.next to cur (inclusive) under child
-                    const firstDependent = child.next;
-                    const lastDependent = cur;
-                    const afterLast = cur.next;
-
-                    // Update parent pointers
-                    let temp = firstDependent;
-                    while (temp) {
-                        temp.parent = child;
-                        if (temp === lastDependent) break;
-                        temp = temp.next;
-                    }
-
-                    // Reconnect the sibling chain
-                    child.next = afterLast;
-
-                    // Set up child's children
-                    child.list = firstDependent;
-                    lastDependent!.next = null;
+                if (child.list) {
+                    stack.push(child);
                 }
-            }
 
-            // Recursively process this child's children (including newly created implicit children)
-            if (child.list) {
-                this.createImplicitMenus(child);
+                child = child.next;
             }
-
-            child = child.next;
         }
     }
 
-    /**
-     * Convert node tree to Menu array with proper indentation.
-     * Indentation is calculated dynamically based on parent chain.
-     */
+    private nestPredecessorChainIfNeeded(
+        node: MenuNode,
+        getNodeDepSymbols: (target: MenuNode) => ReadonlySet<string> | null
+    ): void {
+        const current = node.list;
+        if (!current || !current.next) {
+            return; // 0 或 1 个孩子，无事可做
+        }
+
+        let probe = current;
+        while (probe.next) {
+            const nextNode = probe.next;
+            if (!probe.item?.name || !nextNode.item?.name) {
+                return; // 匿名节点（choice 容器等）走慢路径
+            }
+            const depSymbols = getNodeDepSymbols(nextNode);
+            if (!depSymbols || !depSymbols.has(probe.item.name)) {
+                return; // 不是"依赖紧前驱"的纯链
+            }
+            probe = nextNode;
+        }
+
+        const head = node.list!;
+        let prev: MenuNode = head;
+        let cursor: MenuNode | null = head.next;
+        while (cursor) {
+            const next: MenuNode | null = cursor.next;
+            prev.list = cursor;
+            cursor.parent = prev;
+            cursor.next = null;
+            prev.invalidateChildTail();
+            prev = cursor;
+            cursor = next;
+        }
+        node.invalidateChildTail();
+    }
+
+    private implicitMenuDependencyOf(node: MenuNode): string | null {
+        if (node.prompt) {
+            const promptCond = node.prompt[1];
+            if (promptCond && promptCond !== 'y') {
+                return promptCond;
+            }
+        }
+        return node.dep || node.explicit_dep || null;
+    }
+
+    private getDependencySymbols(dependency: string): ReadonlySet<string> {
+        const cacheKey = dependency.trim();
+        const cached = this.dependencySymbolSets.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+
+        const symbols = new Set<string>();
+        try {
+            this.collectDependencySymbols(this.exprParser.parse(cacheKey), symbols);
+        } catch (error) {
+            Logger.warn(`[IMPLICIT_MENU] Failed to parse dependency expression "${dependency}": ${error}`);
+        }
+        this.dependencySymbolSets.set(cacheKey, symbols);
+        return symbols;
+    }
+
+    private collectDependencySymbols(expr: ExprNode, into: Set<string>): void {
+        switch (expr.type) {
+            case ExprType.SYMBOL:
+                into.add(expr.value as string);
+                return;
+            case ExprType.AND:
+                if (expr.left) {
+                    this.collectDependencySymbols(expr.left, into);
+                }
+                if (expr.right) {
+                    this.collectDependencySymbols(expr.right, into);
+                }
+                return;
+            case ExprType.EQUAL: {
+                const left = expr.left;
+                const right = expr.right;
+                if (left && right && left.type === ExprType.SYMBOL && right.type === ExprType.SYMBOL) {
+                    if (right.value === 'y' || right.value === 'm') {
+                        into.add(left.value as string);
+                    }
+                    if (left.value === 'y' || left.value === 'm') {
+                        into.add(right.value as string);
+                    }
+                }
+                return;
+            }
+            case ExprType.UNEQUAL: {
+                const left = expr.left;
+                const right = expr.right;
+                if (left && right && left.type === ExprType.SYMBOL && right.type === ExprType.SYMBOL) {
+                    if (right.value === 'n') {
+                        into.add(left.value as string);
+                    }
+                    if (left.value === 'n') {
+                        into.add(right.value as string);
+                    }
+                }
+                return;
+            }
+            default:
+
+                return;
+        }
+    }
+
     private convertToMenuArray(root: MenuNode): Menu[] {
         const menus: Menu[] = [];
-        
-        // Debug: Log root node status
-////console.log('\n[convertToMenuArray] Root node check:');
-////console.log('  root.item exists:', !!root.item);
-////console.log('  root.prompt:', root.prompt);
-        if (root.item) {
-////console.log('  root.item.title:', root.item.title);
-////console.log('  root.item.name:', root.item.name);
-        }
-        
-        // If root has a mainmenu (item), handle it specially
+
         if (root.item && root.prompt) {
-////console.log('[MAINMENU_CONVERT] Creating main menu tree from root');
             const mainMenu = root.item;
             mainMenu.indentLevel = 0;
             mainMenu.children = [];
             mainMenu.isCollapsed = false;  // Mainmenu should always be expanded
-            
-////console.log('[MAINMENU_CONVERT] Mainmenu details:');
-////console.log(`[MAINMENU_CONVERT]   - Title: "${mainMenu.title}"`);
-////console.log(`[MAINMENU_CONVERT]   - Type: ${mainMenu.type}`);
-////console.log(`[MAINMENU_CONVERT]   - isMenuconfig: ${mainMenu.isMenuconfig}`);
-////console.log(`[MAINMENU_CONVERT]   - isVisible: ${mainMenu.isVisible}`);
-            
-            // Process all children of the root as children of mainmenu
+
             let child: MenuNode | null = root.list;
-            let _childCount = 0;
             while (child) {
                 if (child.item) {
-////console.log(`  Processing child ${_childCount}: ${child.item.title || child.item.name}`);
-                    // Special handling for top-level menu items like RT-Thread Kernel
-                    // These should be collapsible menu containers, not normal config items
+
                     if (child.item.type === 'menu' || child.item.isMenuconfig) {
                         child.item.isCollapsed = child.item.isCollapsed ?? true; // Default to collapsed
-////console.log(`    Setting ${child.item.title} as collapsible menu, isCollapsed: ${child.item.isCollapsed}`);
                     }
                     this.convertChildNode(child, mainMenu.children);
-                    _childCount++;
                 }
                 child = child.next as MenuNode | null;
             }
-            
-            // Push the mainmenu itself as the top-level container with all its children
-            // This will show the mainmenu title at the top of the UI
+
             menus.push(mainMenu);
-////console.log(`[MAINMENU_CONVERT] Added mainMenu "${mainMenu.title}" to menus array as top-level container`);
-////console.log(`[MAINMENU_CONVERT]   - Children count: ${mainMenu.children.length}`);
-            if (mainMenu.children.length > 0) {
-////console.log(`[MAINMENU_CONVERT]   - First child: ${mainMenu.children[0].title || mainMenu.children[0].name}`);
-            }
         } else {
-////console.log('[convertToMenuArray] No mainmenu, processing children as top-level');
-            // No mainmenu, process children as top-level items
+
             this.convertNode(root, menus, true);
         }
-        
-////console.log(`[convertToMenuArray] Returning ${menus.length} menu(s)`);
-        if (menus.length > 0) {
-////console.log(`  First menu: name="${menus[0].name}", title="${menus[0].title}", type="${menus[0].type}", isMenuconfig="${menus[0].isMenuconfig}"`);
-            if (menus[0].children) {
-////console.log(`  First menu has ${menus[0].children.length} children`);
-            }
-        }
-        
+
         return menus;
     }
 
-    /**
-     * Recursively convert nodes to Menu array
-     */
     private convertNode(node: MenuNode, menus: Menu[], isRoot: boolean = false): void {
-        // Skip the root node itself
+
         if (!isRoot && node.item) {
             this.convertChildNode(node, menus);
         } else if (isRoot) {
-            // For root, just process its children
+
             let child: MenuNode | null = node.list;
             while (child) {
                 this.convertNode(child, menus, false);
@@ -1432,54 +2000,68 @@ export class KconfigParser {
             }
         }
     }
-    
-    /**
-     * Convert child nodes recursively without adding to flat array
-     */
+
     private convertChildNode(node: MenuNode, parentChildren: Menu[]): void {
-        if (node.item) {
-            const menu = node.item;
+        if (!node.item) {
+            return;
+        }
 
-            // Calculate indentation dynamically
-            menu.indentLevel = node.calculateIndent();
+        const emit = (current: MenuNode, target: Menu[], indent: number): Menu => {
+            const menu = current.item as Menu;
+            menu.indentLevel = indent;
 
-            // CRITICAL FIX: Set shouldIndentChildren for nodes with children
-            // This is required for proper indentation in the frontend
-            if (node.list) {
-                // For menuconfig and config nodes with children, enable child indentation
-                menu.shouldIndentChildren = true;
-            } else {
-                menu.shouldIndentChildren = false;
-            }
+            menu.shouldIndentChildren = current.list !== null;
 
-            // Ensure isCollapsed is properly set for menuconfig items
             if (menu.isMenuconfig) {
                 menu.isCollapsed = menu.isCollapsed ?? false;
             }
 
-            // Add to parent's children array
-            parentChildren.push(menu);
+            target.push(menu);
 
-            // Process children as nested items
-            if (node.list) {
-                menu.children = [];
-                let child: MenuNode | null = node.list;
-                while (child) {
-                    if (child.item) {
-                        // Recursively process child
-                        this.convertChildNode(child, menu.children);
-                    }
-                    child = child.next as MenuNode | null;
+            if (current.list) {
+                if (menu.children) {
+                    menu.children.length = 0;
+                } else {
+                    menu.children = [];
                 }
+            }
+            return menu;
+        };
+
+        const rootIndent = node.calculateIndent();
+        const rootMenu = emit(node, parentChildren, rootIndent);
+        if (!node.list) {
+            return;
+        }
+
+        const nextSiblings: (MenuNode | null)[] = [node.list];
+        const targets: Menu[][] = [rootMenu.children];
+        const indents: number[] = [rootIndent + node.indentContribution()];
+
+        while (nextSiblings.length > 0) {
+            const top = nextSiblings.length - 1;
+            const child = nextSiblings[top];
+            if (!child) {
+                nextSiblings.pop();
+                targets.pop();
+                indents.pop();
+                continue;
+            }
+            nextSiblings[top] = child.next as MenuNode | null;
+
+            if (!child.item) {
+                continue;
+            }
+
+            const childMenu = emit(child, targets[top], indents[top]);
+            if (child.list) {
+                nextSiblings.push(child.list);
+                targets.push(childMenu.children);
+                indents.push(indents[top] + child.indentContribution());
             }
         }
     }
 
-    // ========== Helper Methods ==========
-
-    /**
-     * Create a Menu object with default values
-     */
     private createMenu(options: Partial<Menu>): Menu {
         return {
             id: `menu-${this.currentId++}`,
@@ -1502,11 +2084,12 @@ export class KconfigParser {
             optionEnvVar: options.optionEnvVar ?? null,
             optionDefconfigList: options.optionDefconfigList ?? false,
             optionModules: options.optionModules ?? false,
+            optionAllnoconfigY: options.optionAllnoconfigY ?? false,
             implies: options.implies ? [...options.implies] : [],
             implyConditions: options.implyConditions ? { ...options.implyConditions } : undefined,
             autoImpliedValue: options.autoImpliedValue,
             allowedTristateValues: options.allowedTristateValues ? [...options.allowedTristateValues] : undefined,
-            // Enhanced help information
+
             linenr: options.linenr,
             menuPath: options.menuPath,
             directDepValue: options.directDepValue,
@@ -1518,73 +2101,186 @@ export class KconfigParser {
         };
     }
 
-    /**
-     * Read a file and return its lines
-     */
     private async readFile(filepath: string): Promise<string[]> {
-        // Check cache first
-        if (this.fileContentCache.has(filepath)) {
-            return this.fileContentCache.get(filepath)!;
+
+        const cached = this.fileContentCache.get(filepath);
+        if (cached !== undefined) {
+            return cached;
         }
-        
+
+        let inflight = this.inFlightFileReads.get(filepath);
+        while (inflight) {
+            await inflight.catch(() => undefined);
+            const settled = this.fileContentCache.get(filepath);
+            if (settled !== undefined) {
+                return settled;
+            }
+
+            const next = this.inFlightFileReads.get(filepath);
+            if (next === inflight) {
+                break;
+            }
+            inflight = next;
+        }
+
+        const task = this.readFileFromDisk(filepath);
+        this.inFlightFileReads.set(filepath, task);
         try {
-            const content = await fs.promises.readFile(filepath, 'utf-8');
-            const lines = content.split('\n');
-            
-            // Cache the content
+            return await task;
+        } finally {
+            if (this.inFlightFileReads.get(filepath) === task) {
+                this.inFlightFileReads.delete(filepath);
+            }
+        }
+    }
+
+    private async readFileFromDisk(filepath: string): Promise<string[]> {
+        try {
+            const handle = await fs.promises.open(filepath, 'r');
+            let content: string;
+            try {
+                const stat = await handle.stat();
+                content = await handle.readFile('utf-8');
+                this.readTimeStamps.set(path.normalize(filepath), stampOfStat(stat));
+            } finally {
+                await handle.close();
+            }
+
+            const lines = normalizeLineContinuations(
+                content.indexOf('\r') === -1 ? content.split('\n') : content.split(/\r?\n/)
+            );
+
             this.fileContentCache.set(filepath, lines);
             this.scheduleSourcePrefetch(lines, filepath, 0);
-            
+
             return lines;
         } catch (error) {
             const err = error as NodeJS.ErrnoException;
+            this.failedFileReads.add(path.normalize(filepath));
             if (err && err.code === "ENOENT") {
+                this.readTimeStamps.set(path.normalize(filepath), READ_TIME_ABSENT_STAMP);
                 return [];
             }
+
+            this.readTimeStamps.set(path.normalize(filepath), await sampleFileStamp(filepath));
             Logger.warn(`Failed to read file ${filepath}: ${error}`);
             return [];
         }
     }
 
-    /**
-     * Parse source directive and return resolved file paths
-     */
+    private async readFilesDeduplicated(files: string[]): Promise<Map<string, string[]>> {
+        const loaded = new Map<string, string[]>();
+        const toRead: string[] = [];
+        const queued = new Set<string>();
+
+        for (const file of files) {
+            if (this.fileContentCache.has(file) || this.inFlightFileReads.has(file) || queued.has(file)) {
+                continue;
+            }
+            queued.add(file);
+            toRead.push(file);
+        }
+
+        if (toRead.length === 0) {
+            return loaded;
+        }
+
+        const tasks = toRead.map((file) => {
+            const task = this.concurrentProcessor.readFileLimitedWithStamp(file).then(
+                async (result) => {
+                    if (result.content === null) {
+                        this.failedFileReads.add(path.normalize(file));
+
+                        this.readTimeStamps.set(path.normalize(file), await sampleFileStamp(file));
+                        return [];
+                    }
+
+                    this.readTimeStamps.set(path.normalize(file), result.stamp);
+                    const existing = this.fileContentCache.get(file);
+                    if (existing !== undefined) {
+                        return existing;
+                    }
+
+                    const lines = normalizeLineContinuations(
+                        result.content.indexOf('\r') === -1
+                            ? result.content.split('\n')
+                            : result.content.split(/\r?\n/)
+                    );
+                    this.fileContentCache.set(file, lines);
+                    loaded.set(file, lines);
+                    return lines;
+                },
+                async (error) => {
+                    this.failedFileReads.add(path.normalize(file));
+
+                    this.readTimeStamps.set(path.normalize(file), await sampleFileStamp(file));
+                    Logger.warn(`Failed to read file ${file}: ${error}`);
+                    return [];
+                }
+            );
+            this.inFlightFileReads.set(file, task);
+            return { file, task };
+        });
+
+        try {
+            await Promise.all(tasks.map((entry) => entry.task));
+        } finally {
+            for (const { file, task } of tasks) {
+                if (this.inFlightFileReads.get(file) === task) {
+                    this.inFlightFileReads.delete(file);
+                }
+            }
+        }
+
+        return loaded;
+    }
+
     private async parseSource(
-        line: string,
+        keyword: string,
+        argument: string,
         currentFile: string,
-        options?: { suppressWarnings?: boolean }
+        options?: { suppressWarnings?: boolean; speculative?: boolean }
     ): Promise<{ files: string[]; optional: boolean } | null> {
-        const match = line.match(/^(source|rsource|osource|orsource)\s+"?([^"]+)"?/);
-        if (!match) {
+        if (!SOURCE_KEYWORDS.has(keyword)) {
             return null;
         }
-        
-        const directive = match[1];
-        let sourcePath = match[2];
-        const optional = directive.startsWith('o');
-        const isRelativeDirective = directive === 'rsource' || directive === 'orsource';
+        const directive = keyword;
+        let sourcePath = this.unquoteSourcePath(stripTrailingComment(argument).trim());
+        if (!sourcePath) {
+            return null;
+        }
+
+        const optional = directive.startsWith('o') || directive.startsWith('g');
+        const isRelativeDirective = directive === 'rsource' || directive === 'orsource' || directive === 'grsource';
         const srctreeRoot = this.srctreeRoot;
-        
-        // Expand variables in the path
-        sourcePath = this.expandVariables(sourcePath);
-////console.log(`[parseSource] Processing ${directive} "${match[2]}"`);
-////console.log(`[parseSource] After variable expansion: ${sourcePath}`);
-////console.log(`[parseSource] Current file: ${currentFile}`);
-        
-        // 计算解析基准路径
+
+        const speculative = options?.speculative === true;
+        if (speculative) {
+            this.speculativeExpansionDepth += 1;
+        }
+        try {
+            sourcePath = this.expandVariables(sourcePath);
+        } finally {
+            if (speculative) {
+                this.speculativeExpansionDepth -= 1;
+            }
+        }
+
         const baseDir = path.isAbsolute(sourcePath)
             ? ''
             : (isRelativeDirective ? path.dirname(currentFile) : srctreeRoot);
         const resolvedPattern = path.join(baseDir, sourcePath);
-////console.log(`[parseSource] Resolved path: ${resolvedPattern}`);
-        
-        // 判断是否包含通配符
-        if (hasMagic(sourcePath)) {
+
+        if (this.pathHasGlobMagic(sourcePath)) {
+
+            if (speculative) {
+                return null;
+            }
             try {
-                const files = this.deduplicateSourceFiles((await glob(resolvedPattern, { nodir: true }))
-                    .map(file => path.normalize(file))
-                    .sort((a, b) => a.localeCompare(b)));
-                
+                const files = await this.resolveGlob(resolvedPattern);
+
+                this.sourceGlobExpansions.set(resolvedPattern, files);
+
                 if (files.length === 0 && !optional && !options?.suppressWarnings) {
                     Logger.warn(`Source directive matched zero files: ${resolvedPattern}`);
                     return null;
@@ -1597,26 +2293,159 @@ export class KconfigParser {
                 return null;
             }
         } else {
-            // Single file
-            const normalizedPath = path.normalize(resolvedPattern);
-            return { files: this.deduplicateSourceFiles([normalizedPath]), optional };
+
+            return { files: [resolvedPattern], optional };
         }
     }
 
-    private collectSourceDirectives(lines: string[]): string[] {
+    private readDirCached(dir: string): Promise<fs.Dirent[] | null> {
+        let pending = this.dirEntriesCache.get(dir);
+        if (!pending) {
+            pending = fs.promises.readdir(dir, { withFileTypes: true }).catch(() => null);
+            this.dirEntriesCache.set(dir, pending);
+        }
+        return pending;
+    }
+
+    private async fastSimpleGlob(pattern: string): Promise<string[] | null> {
+        if (process.platform === 'win32' && pattern.includes('/')) {
+            return null;
+        }
+        if (/[?[\]{}!+@\\]/.test(pattern)) {
+            return null;
+        }
+        const firstStar = pattern.indexOf('*');
+        if (firstStar === -1 || pattern.indexOf('*', firstStar + 1) !== -1) {
+            return null;
+        }
+        const dirEnd = pattern.lastIndexOf(path.sep);
+        if (dirEnd <= 0) {
+            return null;
+        }
+        const base = pattern.slice(0, dirEnd);
+        const rest = pattern.slice(dirEnd + 1);
+        if (rest.includes('*')) {
+            const star = rest.indexOf('*');
+            const prefix = rest.slice(0, star);
+            const suffix = rest.slice(star + 1);
+            const entries = await this.readDirCached(base);
+            if (!entries) {
+                return [];
+            }
+            const out: string[] = [];
+            for (const entry of entries) {
+                if (entry.name.startsWith('.')) {
+                    continue;
+                }
+                if (
+                    entry.name.length < prefix.length + suffix.length ||
+                    !entry.name.startsWith(prefix) ||
+                    !entry.name.endsWith(suffix)
+                ) {
+                    continue;
+                }
+                const fullPath = path.join(base, entry.name);
+                if (entry.isFile()) {
+                    out.push(fullPath);
+                } else if (entry.isSymbolicLink()) {
+                    try {
+                        if (!(await fs.promises.stat(fullPath)).isDirectory()) {
+                            out.push(fullPath);
+                        }
+                    } catch { /* intentionally empty */
+
+                    }
+                }
+            }
+            return out;
+        }
+        const starSep = pattern.indexOf(`${path.sep}*${path.sep}`);
+        if (starSep <= 0) {
+            return null;
+        }
+        const parent = pattern.slice(0, starSep);
+        const tail = pattern.slice(starSep + 3);
+        if (!tail || tail === '.' || tail === '..' || tail.includes(path.sep)) {
+            return null;
+        }
+        const entries = await this.readDirCached(parent);
+        if (!entries) {
+            return [];
+        }
+        const out: string[] = [];
+        await Promise.all(entries.map(async (entry) => {
+            if (entry.name.startsWith('.')) {
+                return;
+            }
+            if (!entry.isDirectory() && !entry.isSymbolicLink()) {
+                return;
+            }
+            const fullPath = path.join(parent, entry.name, tail);
+            try {
+                if (!(await fs.promises.stat(fullPath)).isDirectory()) {
+                    out.push(fullPath);
+                }
+            } catch { /* intentionally empty */
+
+            }
+        }));
+        return out;
+    }
+
+    private async resolveGlob(resolvedPattern: string): Promise<string[]> {
+        const matched = (await this.fastSimpleGlob(resolvedPattern)) ?? await glob(resolvedPattern, { nodir: true });
+
+        return this.deduplicateSourceFiles(
+            sortPathsDeterministically(matched.map((file) => path.normalize(file))),
+            true
+        );
+    }
+
+    private unquoteSourcePath(raw: string): string {
+        const first = raw[0];
+        if (first === '"' || first === "'") {
+            if (raw.length >= 2 && raw[raw.length - 1] === first) {
+                return unescapeKconfigString(raw.slice(1, -1)).trim();
+            }
+            return raw.slice(1).trim();
+        }
+        return raw;
+    }
+
+    private pathHasGlobMagic(sourcePath: string): boolean {
+        if (!KconfigParser.GLOB_MAGIC_CHARS.test(sourcePath)) {
+            return false;
+        }
+        const cached = this.globMagicCache.get(sourcePath);
+        if (cached !== undefined) {
+            return cached;
+        }
+        const result = hasMagic(sourcePath);
+        this.globMagicCache.set(sourcePath, result);
+        return result;
+    }
+
+    private collectSourceDirectives(lines: string[]): Array<{ keyword: string; argument: string }> {
         if (!lines || lines.length === 0) {
             return [];
         }
 
-        const directives: string[] = [];
+        const directives: Array<{ keyword: string; argument: string }> = [];
         for (const rawLine of lines) {
+
+            if (rawLine.indexOf("source") === -1) {
+                continue;
+            }
             const line = rawLine.trim();
+
+            const keyword = kconfigCommandKeyword(line);
             if (
                 line &&
-                (line.startsWith("source ") || line.startsWith("rsource ") || line.startsWith("osource ") || line.startsWith("orsource ")) &&
+                keyword !== null &&
+                SOURCE_KEYWORDS.has(keyword) &&
                 !line.includes("$(")
             ) {
-                directives.push(line);
+                directives.push({ keyword, argument: commandArgument(line, keyword) });
             }
         }
         return directives;
@@ -1638,12 +2467,17 @@ export class KconfigParser {
         const task = (async () => {
             const nextDepth = depth + 1;
             for (const directive of directives) {
-                const sourceResult = await this.parseSource(directive, currentFile, { suppressWarnings: true });
+                const sourceResult = await this.parseSource(
+                    directive.keyword,
+                    directive.argument,
+                    currentFile,
+
+                    { suppressWarnings: true, speculative: true }
+                );
                 if (!sourceResult || !sourceResult.files || sourceResult.files.length === 0) {
                     continue;
                 }
-                for (const sourceFile of sourceResult.files) {
-                    const normalized = path.normalize(sourceFile);
+                for (const normalized of sourceResult.files) {
                     if (this.fileContentCache.has(normalized)) {
                         continue;
                     }
@@ -1655,8 +2489,7 @@ export class KconfigParser {
                 }
             }
             this.ensureSourcePrefetchWorker();
-        })().catch((error) => {
-            Logger.debugSource(() => `[SOURCE_PREFETCH] Failed to schedule prefetch for ${currentFile}: ${error}`);
+        })().catch(() => { /* intentionally empty */
         });
 
         this.prefetchTasks.add(task);
@@ -1673,28 +2506,48 @@ export class KconfigParser {
         const task = (async () => {
             this.sourcePrefetchWorkerRunning = true;
             try {
-                while (this.allowBackgroundPrefetch && this.sourcePrefetchQueue.length > 0) {
-                    const batch = this.sourcePrefetchQueue.splice(0, KconfigParser.SOURCE_PREFETCH_BATCH_SIZE);
-                    const filePaths = batch.map((entry) => entry.filePath);
+                while (
+                    this.allowBackgroundPrefetch &&
+                    this.sourcePrefetchQueueHead < this.sourcePrefetchQueue.length
+                ) {
+                    const batchEnd = Math.min(
+                        this.sourcePrefetchQueueHead + KconfigParser.SOURCE_PREFETCH_BATCH_SIZE,
+                        this.sourcePrefetchQueue.length
+                    );
+                    const filePaths: string[] = [];
                     const depthByFile = new Map<string, number>();
-                    for (const entry of batch) {
+                    for (let i = this.sourcePrefetchQueueHead; i < batchEnd; i++) {
+                        const entry = this.sourcePrefetchQueue[i];
+                        this.sourcePrefetchQueue[i] = undefined;
+                        if (!entry) {
+                            continue;
+                        }
+                        filePaths.push(entry.filePath);
                         const previousDepth = depthByFile.get(entry.filePath);
                         if (previousDepth === undefined || entry.depth < previousDepth) {
                             depthByFile.set(entry.filePath, entry.depth);
                         }
                     }
+                    this.sourcePrefetchQueueHead = batchEnd;
+                    if (this.sourcePrefetchQueueHead === this.sourcePrefetchQueue.length) {
+                        this.sourcePrefetchQueue.length = 0;
+                        this.sourcePrefetchQueueHead = 0;
+                    } else if (
+                        this.sourcePrefetchQueueHead >= KconfigParser.SOURCE_PREFETCH_BATCH_SIZE &&
+                        this.sourcePrefetchQueueHead * 2 >= this.sourcePrefetchQueue.length
+                    ) {
+                        this.sourcePrefetchQueue = this.sourcePrefetchQueue.slice(this.sourcePrefetchQueueHead);
+                        this.sourcePrefetchQueueHead = 0;
+                    }
+                    if (filePaths.length === 0) {
+                        continue;
+                    }
 
-                    const preloaded = await this.concurrentProcessor.readFilesAsync(filePaths);
+                    const preloaded = await this.readFilesDeduplicated(filePaths);
                     if (!this.allowBackgroundPrefetch) {
                         break;
                     }
-                    for (const [filePath, content] of preloaded.entries()) {
-                        if (this.fileContentCache.has(filePath)) {
-                            continue;
-                        }
-                        const lines = content.split("\n");
-                        this.fileContentCache.set(filePath, lines);
-
+                    for (const [filePath, lines] of preloaded.entries()) {
                         const currentDepth = depthByFile.get(filePath) ?? KconfigParser.SOURCE_PREFETCH_MAX_DEPTH;
                         if (currentDepth < KconfigParser.SOURCE_PREFETCH_MAX_DEPTH) {
                             this.scheduleSourcePrefetch(lines, filePath, currentDepth);
@@ -1703,7 +2556,10 @@ export class KconfigParser {
                 }
             } finally {
                 this.sourcePrefetchWorkerRunning = false;
-                if (this.allowBackgroundPrefetch && this.sourcePrefetchQueue.length > 0) {
+                if (
+                    this.allowBackgroundPrefetch &&
+                    this.sourcePrefetchQueueHead < this.sourcePrefetchQueue.length
+                ) {
                     this.ensureSourcePrefetchWorker();
                 }
             }
@@ -1715,14 +2571,14 @@ export class KconfigParser {
         }).catch(() => undefined);
     }
 
-    private deduplicateSourceFiles(files: string[]): string[] {
+    private deduplicateSourceFiles(files: string[], alreadyNormalized: boolean = false): string[] {
         if (!files || files.length <= 1) {
             return files;
         }
         const seen = new Set<string>();
         const deduped: string[] = [];
         for (const file of files) {
-            const normalized = path.normalize(file);
+            const normalized = alreadyNormalized ? file : path.normalize(file);
             if (seen.has(normalized)) {
                 continue;
             }
@@ -1741,77 +2597,45 @@ export class KconfigParser {
             return;
         }
         try {
-            const preloaded = await this.concurrentProcessor.readFilesAsync(uncachedFiles);
-            preloaded.forEach((content, filePath) => {
-                if (!this.fileContentCache.has(filePath)) {
-                    const lines = content.split('\n');
-                    this.fileContentCache.set(filePath, lines);
-                    this.scheduleSourcePrefetch(lines, filePath, 1);
-                }
+            const preloaded = await this.readFilesDeduplicated(uncachedFiles);
+            preloaded.forEach((lines, filePath) => {
+                this.scheduleSourcePrefetch(lines, filePath, 1);
             });
-            Logger.debugParser(`[SOURCE_PRELOAD] Preloaded ${preloaded.size}/${uncachedFiles.length} files for directive: ${directive}`);
         } catch (error) {
             Logger.warn(`Failed to preload source files for directive "${directive}": ${error}`);
         }
     }
 
-    /**
-     * Extract quoted string from a line
-     */
-    private extractQuotedString(line: string): string {
-        const match = line.match(/"([^"]+)"/);
-        return match ? match[1] : line.trim();
-    }
-
-    /**
-     * Parse default value based on type
-     */
-    private parseDefaultValue(value: string, type: menuType): any {
-        value = value.replace(/"/g, '').trim();
-        
-        switch (type) {
-            case menuType.bool: {
-                const lower = value.toLowerCase();
-                return lower === 'y' || lower === 'true' || lower === '1';
-            }
-            case menuType.tristate: {
-                const lower = value.toLowerCase();
-                if (lower === 'y' || lower === 'm' || lower === 'n') {
-                    return lower;
-                }
-                if (lower === 'true') {
-                    return 'y';
-                }
-                if (lower === 'false') {
-                    return 'n';
-                }
-                if (lower === '2') {
-                    return 'y';
-                }
-                if (lower === '1') {
-                    return 'm';
-                }
-                if (lower === '0') {
-                    return 'n';
-                }
-                return lower || 'n';
-            }
-            case menuType.int:
-                return parseInt(value) || 0;
-            case menuType.hex:
-                return value;
-            case menuType.string:
-            default:
-                return value;
-        }
-    }
-
-    /**
-     * Expand variables in a string (e.g., $(RTT_DIR)/Kconfig -> ../../.../Kconfig)
-     */
     private expandVariables(str: string): string {
-        return this.expandKconfigString(str);
+        return expandStringLiteralEnvVars(
+            this.expandKconfigString(str),
+            this.lookupStringLiteralEnvVar,
+            UNAME_RELEASE
+        );
     }
+
+    private readonly expandPromptText = (text: string): string => this.expandStringLiteralText(text);
+
+    private expandStringLiteralText(text: string): string {
+        const macroExpanded = this.expandKconfigString(text, undefined, true);
+        return expandStringLiteralEnvVars(
+            macroExpanded,
+            this.lookupStringLiteralEnvVar,
+            UNAME_RELEASE
+        );
+    }
+
+    private readonly lookupStringLiteralEnvVar = (name: string): string | undefined => {
+        const value = this.env[name];
+        if (value === undefined) {
+            return undefined;
+        }
+        const revalidated = resolveKconfigVariableValue(name, this.srctreeRoot, null, this.env);
+        if (revalidated && revalidated.isExternal && revalidated.value === value) {
+            this.recordConsumedExternalVariable(name, value);
+        }
+        return value;
+    };
 
     private expandDefaultValue(value: string): string {
         if (!value) {
@@ -1820,206 +2644,254 @@ export class KconfigParser {
 
         if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
             const inner = value.substring(1, value.length - 1);
-            const expanded = this.expandKconfigString(inner);
+
+            const macroExpanded = this.expandKconfigString(unescapeKconfigString(inner));
+            const expanded = expandStringLiteralEnvVars(
+                macroExpanded,
+                this.lookupStringLiteralEnvVar,
+                UNAME_RELEASE
+            );
             return `${value[0]}${expanded}${value[value.length - 1]}`;
         }
 
         return this.expandKconfigString(value);
     }
 
-    private expandKconfigString(value: string, visited: Set<string> = new Set()): string {
-        if (!value) {
+    private expandKconfigString(
+        value: string,
+        visited?: Set<string>,
+        macrosOnly: boolean = false
+    ): string {
+
+        if (!value || value.indexOf('$') === -1) {
             return value;
         }
 
-        const replace = (match: string, p1?: string, p2?: string): string => {
+        const seen = visited ?? new Set<string>();
+
+        const replace = (_match: string, p1?: string, p2?: string): string => {
             const varName = (p1 || p2 || '').trim();
             if (!varName) {
                 return '';
             }
 
-            if (visited.has(varName)) {
+            if (seen.has(varName)) {
                 Logger.warn(`Detected recursive variable expansion for ${varName}`);
                 return '';
             }
 
-            visited.add(varName);
-            let resolved = this.resolveVariable(varName, visited);
-            visited.delete(varName);
-            if (resolved === undefined) {
-                resolved = '';
-            }
+            seen.add(varName);
+            const resolved = this.resolveVariable(varName) ?? '';
+            seen.delete(varName);
             return resolved;
         };
 
-        return value.replace(/\$\(([^)]+)\)|\$([A-Za-z_][A-Za-z0-9_]*)/g, replace);
-    }
-
-    private resolveVariable(varName: string, visited: Set<string>): string | undefined {
-        if (varName === "PKGS_DIR") {
-            const envValue = (process.env.PKGS_DIR || "").trim();
-            if (envValue) {
-                return envValue;
-            }
+        if (macrosOnly) {
+            return value.replace(/\$\(([^)]+)\)/g, replace);
         }
 
-        const variable = this.variables.get(varName);
-        if (variable) {
-            if (variable.isRecursive) {
-                return this.expandKconfigString(variable.value, visited);
-            }
-            return variable.value;
-        }
+        const macroExpanded = value.replace(/\$\(([^)]+)\)/g, replace);
 
-        if (varName === 'srctree' || varName === 'SRCTREE') {
-            return this.srctreeRoot;
-        }
-
-        const envValue = process.env[varName];
-        if (envValue !== undefined) {
-            return envValue;
-        }
-
-        Logger.debugParser(`Variable ${varName} not found during expansion, defaulting to empty string`);
-        return '';
-    }
-    
-    /**
-     * Build select relationships in the node tree.
-     * This identifies which configs are selected and marks them accordingly.
-     * Must be called before flattening to preserve selected configs.
-     */
-    private buildSelectRelationshipsInTree(root: MenuNode): void {
-        Logger.debugParser('[SELECT_RELATIONSHIPS] Building select relationships in tree...');
-
-        // First pass: collect all nodes with their names
-        const nodeMap = new Map<string, MenuNode>();
-
-        const collectNodes = (node: MenuNode) => {
-            if (node.item && node.item.name) {
-                nodeMap.set(node.item.name, node);
-                Logger.debugParser(`[SELECT_RELATIONSHIPS] Collected node: ${node.item.name}`);
-            }
-
-            let child = node.list;
-            while (child) {
-                collectNodes(child);
-                child = child.next;
-            }
-        };
-
-        collectNodes(root);
-        Logger.debugParser(`[SELECT_RELATIONSHIPS] Collected ${nodeMap.size} nodes with names`);
-
-        // Second pass: mark nodes that are selected
-        const markSelectedNodes = (node: MenuNode) => {
-            if (node.item && node.item.select) {
-                Logger.debugParser(`[SELECT_RELATIONSHIPS] Processing select statements for ${node.item.name}: [${node.item.select.join(', ')}]`);
-
-                for (const selectTarget of node.item.select) {
-                    const targetNode = nodeMap.get(selectTarget);
-                    if (targetNode && targetNode.item) {
-                        Logger.debugParser(`[SELECT_RELATIONSHIPS] Found target node ${selectTarget}, marking as selected by ${node.item.name}`);
-
-                        // Mark the target as being selected
-                        if (!targetNode.item.selectedBy) {
-                            targetNode.item.selectedBy = [];
-                        }
-                        if (!targetNode.item.selectedBy.includes(node.item.name)) {
-                            targetNode.item.selectedBy.push(node.item.name);
-                            Logger.debugParser(`[SELECT_RELATIONSHIPS] Added selectedBy relationship: ${selectTarget} is selected by ${node.item.name}`);
-                        }
-
-                        // If the target has no prompt but is selected, mark it for special handling
-                        if (!targetNode.prompt && targetNode.item.selectedBy.length > 0) {
-                            // This node should not have its children flattened
-                            // because it needs to maintain its if block structure
-                            targetNode.item.isImplicitContainer = true;
-                            Logger.debugParser(`[SELECT_RELATIONSHIPS] Marked ${selectTarget} as implicit container (no prompt but selected)`);
-                        }
-                    } else {
-                        Logger.debugParser(`[SELECT_RELATIONSHIPS] WARNING: Select target ${selectTarget} not found in node map for selector ${node.item.name}`);
-                    }
+        return macroExpanded.replace(
+            /\$([A-Za-z_][A-Za-z0-9_]*)/g,
+            (match: string, name: string): string => {
+                if (this.isKconfigVariableDefined(name)) {
+                    return replace(match, undefined, name);
                 }
+                return match;
             }
-
-            let child = node.list;
-            while (child) {
-                markSelectedNodes(child);
-                child = child.next;
-            }
-        };
-
-        markSelectedNodes(root);
-
-        // Log final select relationships
-        Logger.debugParser('[SELECT_RELATIONSHIPS] Final select relationships:');
-        for (const [name, node] of nodeMap) {
-            if (node.item && node.item.selectedBy && node.item.selectedBy.length > 0) {
-                Logger.debugParser(`[SELECT_RELATIONSHIPS]   ${name} is selected by: [${node.item.selectedBy.join(', ')}]`);
-            }
-        }
-
-        Logger.debugParser('[SELECT_RELATIONSHIPS] Select relationships building completed');
+        );
     }
-    
-    /**
-     * Build reverse select relationships (selectedBy) in Menu array.
-     * This is called after converting to Menu array for compatibility.
-     */
-    private buildSelectRelationships(menus: Menu[]): void {
-        const allMenus = this.flattenMenus(menus);
 
-        // Build menu map for quick lookup
-        const menuMap = new Map<string, Menu>();
-        for (const menu of allMenus) {
-            if (menu.name) {
-                menuMap.set(menu.name, menu);
-                Logger.debugParser(`[MENU_SELECT_RELATIONSHIPS] Mapped menu: ${menu.name} (has select: ${menu.select.length > 0})`);
+    private isKconfigVariableDefined(name: string): boolean {
+        const resolution = this.resolutionForVariable(name);
+        return resolution !== undefined && resolution.value !== undefined;
+    }
+
+    private readonly expandNameMacro = (inner: string): string => {
+
+        const parts = splitMacroArgs(inner);
+        if (parts.length === 0) {
+            return '';
+        }
+        const fn = parts[0].trim();
+
+        if (!fn) {
+            return '';
+        }
+
+        const builtin = KCONFIG_BUILTIN_FUNCTIONS[fn];
+        if (builtin) {
+            const args = parts.length > 1
+                ? parts.slice(1).map((a) => this.expandMacroTextWithFunctions(a))
+                : [];
+            return builtin(args, this.env);
+        }
+
+        if (parts.length > 1) {
+            for (let i = 1; i < parts.length; i++) {
+                this.expandMacroTextWithFunctions(parts[i]);
             }
         }
 
-        // Build selectedBy relationships
+        if (fn.indexOf(')') === -1) {
+            return this.resolveVariable(fn) ?? '';
+        }
+        return this.expandKconfigString(`$(${fn})`, undefined, true);
+    };
+
+    private readonly expandConditionText = (text: string): string =>
+        this.transformMForCondition(this.expandMacroTextWithFunctions(text));
+
+    private readonly expandDefaultValueText = (text: string): string =>
+        this.expandMacroTextWithFunctions(text);
+
+    private transformMForCondition(condition: string): string {
+        if (!condition || !condition.includes('m') || !HAS_STANDALONE_M_RE.test(condition)) {
+            return condition;
+        }
+        return condition
+            .replace(M_QUOTED_RE, M_CONST_PLACEHOLDER)
+            .replace(
+                M_BARE_RE,
+                (_match, prefix: string) => `${prefix}(m && MODULES)`,
+            )
+            .split(M_CONST_PLACEHOLDER).join("(m && MODULES)");
+    }
+
+    private expandMacroTextWithFunctions(text: string, maxPasses = 20): string {
+        return expandMacroText(text, this.expandNameMacro, maxPasses);
+    }
+
+    private resolutionForVariable(varName: string) {
+        return resolveKconfigVariableValue(varName, this.srctreeRoot, (name) => {
+            const variable = this.variables.get(name);
+            if (!variable) {
+                return undefined;
+            }
+            return variable.isRecursive
+                ? this.expandMacroTextWithFunctions(variable.value)
+                : variable.value;
+        }, this.env);
+    }
+
+    private resolveVariable(varName: string): string | undefined {
+        const resolution = this.resolutionForVariable(varName);
+
+        if (!resolution) {
+
+            this.recordConsumedExternalVariable(varName, '');
+            return '';
+        }
+
+        if (resolution.isExternal) {
+            this.recordConsumedExternalVariable(varName, resolution.value);
+        } else if (resolution.externalValue !== undefined) {
+
+            this.recordConsumedExternalVariable(varName, resolution.externalValue);
+        }
+        return resolution.value;
+    }
+
+    private recordConsumedExternalVariable(varName: string, value: string): void {
+
+        if (this.speculativeExpansionDepth > 0) {
+            return;
+        }
+        const existing = this.consumedExternalVariables.get(varName);
+        if (existing === undefined) {
+            this.consumedExternalVariables.set(varName, value);
+            return;
+        }
+        if (existing !== value) {
+
+            Logger.warn(
+                `External variable ${varName} resolved to two different values in one parse ("${existing}" then "${value}"); keeping the first`
+            );
+        }
+    }
+
+    private buildSelectRelationships(
+        menuMap: Map<string, Menu>,
+        multiGroups: Map<string, Menu[]>,
+        choiceMemberNames: ReadonlySet<string>,
+        selectors: readonly Menu[]
+    ): void {
+        const warnEnabled = Logger.isWarnEnabled();
+
         let selectRelationshipsFound = 0;
-        for (const menu of allMenus) {
-            if (menu.select.length > 0) {
-                Logger.debugParser(`[MENU_SELECT_RELATIONSHIPS] Processing ${menu.name} select targets: [${menu.select.join(', ')}]`);
+        const selectedBySets = new Map<Menu, Set<string>>();
+        const applyTarget = (targetMenu: Menu, _selectTarget: string, selectorName: string): void => {
+            let seen = selectedBySets.get(targetMenu);
+            if (!seen) {
+                seen = new Set(targetMenu.selectedBy);
+                selectedBySets.set(targetMenu, seen);
+            }
+            if (!seen.has(selectorName)) {
+                seen.add(selectorName);
+                targetMenu.selectedBy.push(selectorName);
+                selectRelationshipsFound++;
+            }
 
-                for (const selectTarget of menu.select) {
-                    const targetMenu = menuMap.get(selectTarget);
-                    if (targetMenu) {
-                        if (!targetMenu.selectedBy.includes(menu.name)) {
-                            targetMenu.selectedBy.push(menu.name);
-                            selectRelationshipsFound++;
-                            Logger.debugParser(`[MENU_SELECT_RELATIONSHIPS] Added relation: ${selectTarget} selected by ${menu.name}`);
-                        }
-                    } else {
+            if (!targetMenu.hasPrompt && targetMenu.selectedBy.length > 0) {
+                targetMenu.isImplicitContainer = true;
+            }
+        };
+
+        for (const menu of selectors) {
+
+            for (const selectTarget of menu.select) {
+
+                if (choiceMemberNames.has(selectTarget)) {
+                    continue;
+                }
+                const peerGroup = multiGroups.get(selectTarget);
+                if (peerGroup) {
+                    for (const peer of peerGroup) {
+                        applyTarget(peer, selectTarget, menu.name);
+                    }
+                    continue;
+                }
+                const targetMenu = menuMap.get(selectTarget);
+                if (targetMenu && targetMenu.type === menuType.choice) {
+                    continue;
+                }
+                if (targetMenu) {
+                    applyTarget(targetMenu, selectTarget, menu.name);
+                } else {
+                    if (warnEnabled) {
                         Logger.warn(`[MENU_SELECT_RELATIONSHIPS] WARNING: Select target ${selectTarget} not found for selector ${menu.name}`);
-
-                        // Special warning for DFS_USING_POSIX
-                        if (selectTarget === 'DFS_USING_POSIX') {
-                            Logger.error(`[MENU_SELECT_RELATIONSHIPS] *** ERROR: DFS_USING_POSIX not found in menu map! ***`);
-                        }
                     }
                 }
             }
         }
-        Logger.debugParser(`[MENU_SELECT_RELATIONSHIPS] Built ${selectRelationshipsFound} select relationships`);
     }
-    
-    /**
-     * Flatten menu hierarchy to get all menus.
-     */
-    private flattenMenus(menus: Menu[]): Menu[] {
+
+    protected flattenMenus(menus: Menu[]): Menu[] {
         const result: Menu[] = [];
-        
-        for (const menu of menus) {
+
+        const lists: Menu[][] = [menus];
+        const cursors: number[] = [0];
+
+        while (lists.length > 0) {
+            const top = lists.length - 1;
+            const list = lists[top];
+            const index = cursors[top];
+            if (index >= list.length) {
+                lists.pop();
+                cursors.pop();
+                continue;
+            }
+            cursors[top] = index + 1;
+
+            const menu = list[index];
             result.push(menu);
             if (menu.children && menu.children.length > 0) {
-                result.push(...this.flattenMenus(menu.children));
+                lists.push(menu.children);
+                cursors.push(0);
             }
         }
-        
+
         return result;
     }
 }

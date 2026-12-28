@@ -1,0 +1,164 @@
+mainmenu "Parser lexical fixes"
+
+config CONT_A
+	bool "cont a"
+	default y
+
+config CONT_B
+	bool "cont b"
+	default y
+
+config CONT_C
+	bool "cont c"
+	default y
+
+config CONT_SINGLE
+	bool "cont single"
+	depends on CONT_A && \
+		CONT_B
+	default y
+
+config CONT_MULTI
+	bool "cont multi"
+	depends on CONT_A && \
+		CONT_B && \
+		CONT_C
+	default y
+
+config CONT_SPLIT_NA\
+ME
+	bool "cont split name"
+	default y
+
+config CONT_PROMPT
+	bool "cont joined \
+prompt"
+	default y
+
+config CONT_HELP
+	bool "cont help"
+	default y
+	help
+	  first line ends with a backslash \
+	  second line is still help
+	  third line is still help
+
+config CONT_AFTER_HELP
+	bool "cont after help"
+	default y
+
+config OLD_STYLE_HELP
+	bool "old style ---help---"
+	default y
+	---help---
+	  Same text; only the separator differs.
+	  Second line.
+
+config OLD_STYLE_HELP_MODERN
+	bool "modern help"
+	default y
+	help
+	  Same text; only the separator differs.
+	  Second line.
+
+config lower_case
+	bool "lower case symbol"
+	default y
+
+config Mixed_Case
+	bool "mixed case symbol"
+	default y
+
+config HAS-HYPHEN
+	bool "hyphenated symbol"
+	default y
+
+config OLD_STYLE_BOOLEAN
+	boolean "old style boolean"
+	default y
+
+config NEW_STYLE_BOOL
+	bool "new style bool"
+	default y
+
+config DEF_BOOL_SYM
+	def_bool y
+
+config DEF_TRISTATE_SYM
+	def_tristate y
+
+config DEF_INT_SYM
+	def_int 42
+
+config DEF_HEX_SYM
+	def_hex 0x1f
+
+config DEF_STRING_SYM
+	def_string "def string value"
+
+config DEF_GATE
+	bool "def gate"
+	default y
+
+config DEF_INT_COND
+	def_int 7 if DEF_GATE
+
+menu "menu closed by a hashed endmenu"
+
+config IN_HASH_MENU
+	bool "in hash menu"
+	default y
+
+endmenu#no space before the hash
+
+config AFTER_HASH_MENU
+	bool "after hash menu"
+	default y
+
+config IF_GATE
+	bool "if gate"
+	default y
+
+if IF_GATE
+
+config IN_HASH_IF
+	bool "in hash if"
+	default y
+
+endif#no space before the hash
+
+config AFTER_HASH_IF
+	bool "after hash if"
+	default y
+
+choice
+	prompt "choice closed by endchoice with trailing whitespace"
+	default CH_B_ONE
+
+config CH_B_ONE
+	bool "choice b one"
+
+config CH_B_TWO
+	bool "choice b two"
+
+endchoice
+
+config AFTER_CHOICE_WS
+	bool "after choice ws"
+	default y
+
+choice
+	prompt "choice closed by a commented endchoice"
+	default CH_A_ONE
+
+config CH_A_ONE
+	bool "choice a one"
+
+config CH_A_TWO
+	bool "choice a two"
+
+endchoice # trailing comment after endchoice
+
+config AFTER_CHOICE_COMMENT
+	bool "after choice comment"
+	default y

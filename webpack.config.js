@@ -4,15 +4,14 @@ const webpack = require('webpack');
 const { BundleAnalyzerPlugin } = require('webpack-bundle-analyzer');
 
 module.exports = (env, argv) => {
-  // 判断是否为生产模式
+
   const isProduction = argv.mode === 'production';
-  // 是否启用 bundle 分析
+
   const shouldAnalyze = process.env.ANALYZE === 'true';
 
 const extensionConfig = {
   entry: {
     extension: path.resolve(__dirname, 'src', 'extension.ts'),
-    kconfigServer: path.resolve(__dirname, 'src', 'kconfig', 'server.ts'),
   },
   output: {
     path: path.resolve(__dirname, 'dist'),
@@ -25,13 +24,21 @@ const extensionConfig = {
   },
   devtool: isProduction ? false : 'source-map',
   target: 'node',
+
   node: {
     __dirname: false,
-    __filename: true,
+    __filename: false,
   },
-  externals: {
-    'vscode': 'commonjs vscode',
-  },
+
+  externals: [
+    { vscode: 'commonjs vscode' },
+    function ({ request }, callback) {
+      if (typeof request === 'string' && request.startsWith('node:')) {
+        return callback(null, 'commonjs ' + request.slice('node:'.length));
+      }
+      callback();
+    },
+  ],
   optimization: {
     minimize: isProduction,
   },
@@ -39,7 +46,8 @@ const extensionConfig = {
     rules: [
       {
         test: /\.ts$/,
-        exclude: /node_modules/,
+
+        exclude: [/node_modules/, /src[\\/]test/],
         use: [
           {
             loader: 'ts-loader',
@@ -47,6 +55,8 @@ const extensionConfig = {
               compilerOptions: {
                 module: 'es6',
               },
+
+              onlyCompileBundledFiles: true,
             },
           },
         ],
@@ -54,7 +64,8 @@ const extensionConfig = {
     ],
   },
   resolve: {
-    extensions: ['.js', '.ts'],
+
+    extensions: ['.ts', '.js'],
   },
   infrastructureLogging: {
     level: 'log',
@@ -69,12 +80,15 @@ const webViewConfig = {
     path: path.resolve(__dirname, 'dist', 'views'),
     filename: '[name]-bundle.js',
   },
+
+  target: 'web',
   devtool: isProduction ? false : 'source-map',
   optimization: {
     minimize: isProduction,
   },
   performance: {
-    hints: false,
+
+    hints: isProduction ? 'error' : false,
     maxEntrypointSize: 1024 * 1024, // 1MB
     maxAssetSize: 1024 * 1024, // 1MB
   },
@@ -106,7 +120,8 @@ const webViewConfig = {
       {
         test: /\.vue$/,
         use: 'vue-loader',
-        exclude: /node_modules/,
+
+        exclude: [/node_modules/, /src[\\/]test/],
       },
       {
         test: /\.css$/,
@@ -118,18 +133,25 @@ const webViewConfig = {
           loader: 'ts-loader',
           options: {
             appendTsSuffixTo: [/\.vue$/],
+
+            onlyCompileBundledFiles: true,
+
+            compilerOptions: {
+              module: 'es2020',
+
+              noUnusedLocals: false,
+              noUnusedParameters: false,
+            },
           },
         },
-        exclude: /node_modules/,
+
+        exclude: [/node_modules/, /src[\\/]test/],
       },
     ],
   },
   resolve: {
     conditionNames: ['import'],
     extensions: ['.ts', '.js', '.vue', '.json'],
-    alias: {
-      Vue: 'vue/dist/vue.esm-bundler.js',
-    },
     fallback: {
       os: require.resolve('os-browserify/browser'),
       path: require.resolve('path-browserify'),
@@ -142,6 +164,7 @@ const webViewConfig = {
     new webpack.DefinePlugin({
       __VUE_OPTIONS_API__: false,
       __VUE_PROD_DEVTOOLS__: false,
+      __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: false,
     }),
     ...(shouldAnalyze ? [new BundleAnalyzerPlugin({
       analyzerMode: 'static',

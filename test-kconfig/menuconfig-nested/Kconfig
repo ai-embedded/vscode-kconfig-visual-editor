@@ -1,0 +1,37 @@
+
+mainmenu "Nested menuconfig"
+
+config SMART
+    bool "Enable smart features"
+    default y
+
+menuconfig OUTER
+    bool "Outer menuconfig"
+    depends on SMART
+    default y
+    help
+      First level menuconfig with children.
+
+if OUTER
+
+    menuconfig INNER
+        bool "Inner menuconfig"
+        default n
+        help
+          Second level menuconfig inside an `if` block.
+
+    if INNER
+        config INNER_DETAIL
+            bool "Inner detail"
+            default y
+    endif
+
+    config OUTER_ITEM
+        bool "Outer item"
+        default y
+
+endif
+
+config AFTER
+    bool "After the block"
+    default y

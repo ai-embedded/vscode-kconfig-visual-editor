@@ -1,13 +1,11 @@
 mainmenu "Menu Folding Verification - 100% Compatible with Kconfiglib Test"
 
-# Top-level config for testing
 config TOP_LEVEL_CONFIG
     bool "Top Level Config"
     default y
     help
       This is a top-level configuration item, not inside any menu.
 
-# 🔥 Test 1: Basic Menu Folding
 menu "Basic Menu Test"
 
 config BASIC_BOOL
@@ -31,7 +29,6 @@ config BASIC_STRING
 
 endmenu
 
-# 🔥 Test 2: Nested Menu Folding (2 levels)
 menu "Nested Menu Test"
 
 config NESTED_ENABLE
@@ -60,7 +57,6 @@ config NESTED_PARENT_ITEM
 
 endmenu
 
-# 🔥 Test 3: Deep Nested Menu (3 levels)
 menu "Deep Nesting Test"
 
 config DEEP_ENABLE
@@ -97,7 +93,6 @@ endmenu
 
 endmenu
 
-# 🔥 Test 4: Conditional Menu
 menu "Conditional Menu Test"
     depends on TOP_LEVEL_CONFIG
 
@@ -109,7 +104,6 @@ config CONDITIONAL_ITEM
 
 endmenu
 
-# 🔥 Test 5: Choice Group Test
 choice COMPRESSION_CHOICE
     prompt "Select Compression Algorithm"
     default GZIP
@@ -127,7 +121,6 @@ config LZ4
 
 endchoice
 
-# 🔥 Test 6: Choice Inside Menu
 menu "Menu with Choice"
 
 config MENU_CHOICE_ENABLE
@@ -156,11 +149,9 @@ config AFTER_CHOICE
 
 endmenu
 
-# 🔥 Test 7: Empty Menu
 menu "Empty Menu Test"
 endmenu
 
-# 🔥 Test 8: Single Item Menu
 menu "Single Item Menu"
 
 config SINGLE_ITEM
@@ -171,7 +162,6 @@ config SINGLE_ITEM
 
 endmenu
 
-# 🔥 Test 9: Complex Conditional Menu
 menu "Complex Conditional Menu"
 
 config COMPLEX_ENABLE
@@ -201,7 +191,6 @@ endif
 
 endmenu
 
-# 🔥 Test 10: Menuconfig Type Test
 menuconfig MENUCONFIG_TEST
     bool "Menuconfig Test"
     default n
@@ -228,9 +217,16 @@ endmenu
 
 endif
 
-# 🔥 Test 11: Final Regular Config
 config FINAL_CONFIG
     tristate "Final Config"
     default m
     help
       This is the last configuration item, used to test overall structure.
+
+config TRISTATE_FROM_N
+    tristate "Tristate starting at n"
+    default n
+    help
+      Initial value is n (not y), so the oracle can produce an n→y step.
+      This exercises the tristate replay path that differs between
+      "fixed 3-tier click count" and "click until target".

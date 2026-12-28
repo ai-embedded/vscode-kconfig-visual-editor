@@ -1,0 +1,46 @@
+
+mainmenu "Theme Readonly Probe"
+
+config BOOL_LOCKED
+    bool "Bool locked by select"
+    default n
+
+config TRI_LOCKED
+    tristate "Tristate locked by select"
+    default n
+
+config SEL_ONE
+    bool "Selector one"
+    select BOOL_LOCKED
+    default y
+
+config SEL_TWO
+    bool "Selector two"
+    select BOOL_LOCKED
+    select TRI_LOCKED
+    default y
+
+config INT_PLAIN
+    int "Int plain"
+    default 10
+
+config HEX_PLAIN
+    hex "Hex plain"
+    default 0x10
+
+config STRING_PLAIN
+    string "String plain"
+    default "plain"
+
+config FREE_BOOL
+    bool "Free bool"
+    default y
+
+choice BOOL_CHOICE
+    prompt "Bool choice"
+    default CHOICE_A
+config CHOICE_A
+    bool "Choice A"
+config CHOICE_B
+    bool "Choice B"
+endchoice

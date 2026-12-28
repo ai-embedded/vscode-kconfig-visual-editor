@@ -1,0 +1,18 @@
+mainmenu "Tristate with modules enabled"
+
+config MODULES
+    bool "Enable loadable module support"
+    default y
+
+config TRI_MODULE_SUPPORT
+    tristate "Tristate with m available"
+    default m
+
+config TRI_DEPENDS_ON_MODULES
+    tristate "Tristate depending on modules"
+    depends on MODULES
+    default m
+
+config TRI_FROM_N_WITH_M
+    tristate "Tristate from n, m available"
+    default n

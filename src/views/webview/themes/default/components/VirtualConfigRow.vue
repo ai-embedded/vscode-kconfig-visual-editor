@@ -13,18 +13,32 @@
 -->
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Menu } from "../../../../../menuconfig/Menu";
+import { isMainMenuNode } from "../../shared/collapseState";
+import { ROW_RESIZE_OBSERVER_KEY } from "../menuconfigLogic";
 import ConfigElement from "./configElement.vue";
 
 const props = defineProps<{
   config: Menu;
   depth: number;
+  hasVisibleChildren?: boolean;
   measureEnabled: boolean;
   onHeightChange: (id: string, height: number) => void;
+  treeVersion?: number;
 }>();
 
+const reactiveConfig = computed<Menu>(() => {
+  void props.treeVersion;
+  const cfg = props.config;
+  if (cfg.type === "choice" && Array.isArray(cfg.children)) {
+    return { ...cfg, children: cfg.children.slice() };
+  }
+  return { ...cfg };
+});
+
 const rowRef = ref<HTMLElement | null>(null);
+const sharedObserver = inject(ROW_RESIZE_OBSERVER_KEY, null);
 let resizeObserver: ResizeObserver | null = null;
 let pendingHeightRaf = 0;
 let pendingHeight = 0;
@@ -60,6 +74,12 @@ function scheduleHeight(height: number) {
 }
 
 function stopObserver() {
+  if (sharedObserver) {
+    if (rowRef.value) {
+      sharedObserver.unobserve(rowRef.value);
+    }
+    return;
+  }
   if (resizeObserver && rowRef.value) {
     resizeObserver.unobserve(rowRef.value);
   }
@@ -70,11 +90,16 @@ function stopObserver() {
 }
 
 function startObserver() {
-  if (!props.measureEnabled || resizeObserver || !rowRef.value) {
+  if (!props.measureEnabled || !rowRef.value) {
     return;
   }
-
-  if (!rowRef.value) {
+  if (sharedObserver) {
+    if (props.config?.id) {
+      sharedObserver.observe(rowRef.value, props.config.id);
+    }
+    return;
+  }
+  if (resizeObserver) {
     return;
   }
 
@@ -89,8 +114,8 @@ function startObserver() {
 }
 
 watch(
-  () => props.measureEnabled,
-  (enabled) => {
+  () => [props.measureEnabled, props.config?.id] as const,
+  ([enabled]) => {
     if (!enabled) {
       stopObserver();
       return;
@@ -117,12 +142,14 @@ onBeforeUnmount(() => {
   <div
     ref="rowRef"
     class="virtual-config-row"
+    data-testid="config-row"
+    :data-main-menu="isMainMenuNode(config) || undefined"
     :class="{ 'has-depth': depth > 0 }"
     :style="{
       '--indent-depth': depth
     }"
   >
-    <ConfigElement :config="config" :render-children="false" />
+    <ConfigElement :config="reactiveConfig" :has-visible-children="hasVisibleChildren" />
   </div>
 </template>
 

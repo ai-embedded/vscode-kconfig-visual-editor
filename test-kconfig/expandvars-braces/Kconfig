@@ -1,0 +1,14 @@
+
+mainmenu "braces env expansion"
+
+config VALUE_WITH_BRACES
+    string "value with braces"
+    default "${KCONFIG_E2E_ENV_TWO}"
+
+config VALUE_WITH_UNDEFINED
+    string "value with undefined braces"
+    default "${KCONFIG_E2E_ENV_MISSING}"
+
+config PLAIN_BOOL
+    bool "plain bool"
+    default n

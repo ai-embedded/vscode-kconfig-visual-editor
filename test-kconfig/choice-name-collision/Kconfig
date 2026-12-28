@@ -1,0 +1,30 @@
+
+mainmenu "Named choice colliding with a same-name config"
+
+choice COLLIDE_CHOICE
+	prompt "pick one"
+	default COLLIDE_M1
+
+config COLLIDE_M1
+	bool "m1"
+
+config COLLIDE_M2
+	bool "m2"
+
+endchoice
+
+config COLLIDE_CHOICE
+	int "integer of the same name"
+	default 7
+
+choice CONTROL_CHOICE
+	prompt "control"
+	default CTRL_B
+
+config CTRL_A
+	bool "a"
+
+config CTRL_B
+	bool "b"
+
+endchoice

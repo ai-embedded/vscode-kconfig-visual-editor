@@ -1,9 +1,6 @@
-# Advanced keyword testing
-# Test advanced features such as imply, sources, modules etc.
 
 mainmenu "Advanced keyword testing"
 
-# ==================== Basic configuration ====================
 config BASE_SYSTEM
     bool "Basic system"
     default y
@@ -27,7 +24,6 @@ config OPTIMIZATION_LEVEL
     range 0 3
     default 0
 
-# ==================== Test 1: imply basic usage ====================
 menu "Test 1: imply basic usage"
 
 config ENABLE_DRIVER_FRAMEWORK
@@ -49,7 +45,6 @@ config ENABLE_USB_HOST
 
 endmenu
 
-# ==================== Test 2: Comparison between imply and select ====================
 menu "Test 2: imply vs. select"
 
 config STRONG_DEPENDENCY
@@ -68,7 +63,6 @@ config WEAK_DEPENDENCY
 
 endmenu
 
-# ==================== Test 3: Condition implies ====================
 menu "Test 3: Condition implies"
 
 config ARCH_ARM
@@ -94,39 +88,26 @@ config PLATFORM_DRIVER
 
 endmenu
 
-# ==================== Test 4: osource (optional source) ====================
 menu "Test 4: osource (optional source)"
 
-# The difference between osource and source:
-# - source: The file must exist, otherwise an error will be reported
-# - osource: The file is optional. If it does not exist, no error will be reported.
-
-# Reference an existing file
 osource "advanced-keywords-sub.kconfig"
 
-# Reference a file that may not exist (no error will be reported)
 osource "optional-config.kconfig"
 
-# Reference conditional path
 osource "$(ARCH_DIR)/arch-specific.kconfig"
 
 endmenu
 
-# ==================== Test 5: rsource and orsource ====================
 menu "Test 5: rsource and orsource"
 
-# rsource: relative path source (relative to the current file)
 rsource "sub/relative-config.kconfig"
 
-# source: optional relative path source
 orsource "sub/optional-relative.kconfig"
 
-# rsource using wildcards
 rsource "modules/*/Kconfig"
 
 endmenu
 
-# ==================== Test 6: modules keyword ====================
 menu "Test 6: modules keyword"
 
 config MODULES
@@ -154,7 +135,6 @@ config MODULE_UNLOAD
 
 endmenu
 
-# ==================== Test 7: option keyword ====================
 menu "Test 7: option keyword"
 
 config DEFCONFIG_LIST
@@ -173,7 +153,6 @@ config ALLNOCONFIG_Y
 
 endmenu
 
-# ==================== Test 8: Environment Variables ====================
 menu "Test 8: Environment variables"
 
 config ENV_VAR_TEST
@@ -195,7 +174,6 @@ config BUILD_DIR
 
 endmenu
 
-# ==================== Test 9: Combination of imply and select ====================
 menu "Test 9: Combination of imply and select"
 
 config LIB_CORE
@@ -224,7 +202,6 @@ config APPLICATION
 
 endmenu
 
-# ==================== Test 10: Advanced tristate usage ====================
 menu "Test 10: Advanced tristate usage"
 
 config MODULES_SUPPORT
@@ -251,7 +228,6 @@ config DRIVER_B
 
 endmenu
 
-# ==================== Test 11: Complex imply condition ====================
 menu "Test 11: Complex imply condition"
 
 config COMPLEX_IMPLY_1
@@ -265,7 +241,6 @@ config COMPLEX_IMPLY_1
 
 endmenu
 
-# ==================== Test 12: Real Scenario - File System ====================
 menu "Test 12: Real Scenario - File System Configuration"
 
 config VFS_ENABLE

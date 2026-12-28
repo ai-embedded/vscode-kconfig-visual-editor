@@ -1,0 +1,11 @@
+# Deliberately malformed: this file opens a choice and never closes it.
+# Do NOT add an `endchoice` here - the end-of-file case is the whole point.
+
+choice BROKEN_CHOICE
+	prompt "unterminated choice"
+
+config BROKEN_OPT_A
+	bool "broken option A"
+
+config BROKEN_OPT_B
+	bool "broken option B"

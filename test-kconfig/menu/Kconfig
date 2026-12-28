@@ -12,3 +12,25 @@ menu "Main Settings"
           When enabled, it provides additional functionality.
 
 endmenu
+
+config VISIBLE_IF_GATE
+    bool "Gate for visible-if menu"
+    default n
+
+menu "Conditionally visible menu"
+    visible if VISIBLE_IF_GATE
+
+config VISIBLE_IF_ITEM
+    bool "Item inside visible-if menu"
+    default y
+
+endmenu
+
+config DEPENDS_GATE
+    bool "Gate for depends-on item"
+    default n
+
+config DEPENDS_ITEM
+    bool "Item with depends on"
+    depends on DEPENDS_GATE
+    default y

@@ -1,5 +1,3 @@
-# modules/net/Kconfig
-# Network module configuration automatically loaded through rsource "modules/*/Kconfig"
 
 menu "network module"
 

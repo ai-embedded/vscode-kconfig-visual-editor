@@ -1,0 +1,93 @@
+
+mainmenu "Header Gate Test"
+
+config GATE
+	bool "Gate switch"
+	default n
+	help
+	  Master switch used by the header visibility gate regression test.
+
+config GATED_BOOL
+	bool "Gated bool"
+	depends on GATE
+	default y
+	help
+	  Must not reach config.h while GATE=n.
+
+config GATED_TRISTATE
+	tristate "Gated tristate"
+	depends on GATE
+	default m
+	help
+	  Must not reach config.h while GATE=n.
+
+config GATED_INT
+	int "Gated int"
+	depends on GATE
+	default 99
+	help
+	  Must not reach config.h while GATE=n.
+
+config GATED_HEX
+	hex "Gated hex"
+	depends on GATE
+	default 0x1234
+	help
+	  Must not reach config.h while GATE=n.
+
+config GATED_HEX_BARE
+	hex "Gated hex written without an 0x prefix"
+	depends on GATE
+	default 20
+	help
+	  Must not reach config.h while GATE=n. When GATE=y the header must
+	  carry the 0x prefix, like Kconfiglib's _autoconf_contents() adds it.
+
+config GATED_STRING
+	string "Gated string"
+	depends on GATE
+	default "zz"
+	help
+	  Must not reach config.h while GATE=n.
+
+config UNGATED_BOOL
+	bool "Ungated bool"
+	default y
+
+config UNGATED_INT
+	int "Ungated int"
+	default 42
+
+config UNGATED_HEX
+	hex "Ungated hex"
+	default 0x20
+
+config UNGATED_STRING
+	string "Ungated string"
+	default "keep"
+
+config UNGATED_BOOL_OFF
+	bool "Ungated bool that stays n"
+	default n
+
+config PROMPTLESS_BOOL_ON
+	bool
+	default y
+
+config PROMPTLESS_BOOL_OFF
+	bool
+	default n
+
+config PROMPTLESS_INT
+	int
+	default 7
+
+config ENV_SYMBOL
+	string
+	option env="KCONFIG_HEADER_GATE_ENV"
+	default "env-fallback"
+
+config DEFCONFIG_SYMBOL
+	string
+	option defconfig_list
+	default "arch/defconfig"

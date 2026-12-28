@@ -2,9 +2,9 @@
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
  You may obtain a copy of the License at
- 
+
     http://www.apache.org/licenses/LICENSE-2.0
- 
+
  Unless required by applicable law or agreed to in writing, software
  distributed under the License is distributed on an "AS IS" BASIS,
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -16,8 +16,10 @@
 import { ref, watch, computed, onMounted, nextTick } from 'vue';
 import { Menu } from "../../../../../menuconfig/Menu";
 import { IconQuestion, IconLock } from "@iconify-prerendered/vue-codicon";
+import ConfigHelpSection from "./ConfigHelpSection.vue";
 import { useMenuconfigStore } from "../../../store";
 import { storeToRefs } from "pinia";
+import { computeSelectWidth } from "../../shared/textWidth";
 
 interface Props {
   config: Menu;
@@ -25,16 +27,50 @@ interface Props {
 
 const props = defineProps<Props>();
 const emit = defineEmits<{
-  change: [value: string];
+  change: [value: string | null];
 }>();
 
 const store = useMenuconfigStore();
 const { closeAllHelpTimestamp } = storeToRefs(store);
 
-const localValue = ref(props.config.value || '');
+const isOptional = computed(() => props.config.isOptional === true);
+const isTristateChoice = computed(() => props.config.choiceType === 'tristate');
+const options = computed(() => {
+  return props.config.children || [];
+});
+const hasModules = computed(() =>
+  options.value.some((c: Menu) => c.type === 'tristate' && c.allowedTristateValues?.includes('m'))
+);
+const canBeMMode = computed(() => isTristateChoice.value && hasModules.value);
+const selectedYChild = computed(() =>
+  options.value.find((c: Menu) => c.value === true || c.value === 'y')
+);
+const isMMode = computed(() => {
+  if (!canBeMMode.value) {
+    return false;
+  }
+  if (props.config.value === '__MODE_M__') {
+    return true;
+  }
+  if (selectedYChild.value) {
+    return false;
+  }
+  if (options.value.some((c: Menu) => c.value === 'm')) {
+    return true;
+  }
+  return !isOptional.value && (props.config.value === null || props.config.value === undefined || props.config.value === '');
+});
+
+const resolveLocalValue = () => {
+  if (isMMode.value) {
+    return '__MODE_M__';
+  }
+  return props.config.value || '';
+};
+
+const localValue = ref(resolveLocalValue());
 const isHelpVisible = ref(false);
 
-// 计算只读状态
 const isReadonly = computed(() => {
   return props.config.isReadonly || false;
 });
@@ -43,9 +79,23 @@ const readonlyReason = computed(() => {
   return props.config.readonlyReason;
 });
 
-const options = computed(() => {
-  return props.config.children || [];
-});
+const tristateMembers = computed(() =>
+  options.value.filter((c: Menu) => c.isVisible !== false && c.type === 'tristate')
+);
+
+function toggleTristateMemberM(child: Menu, event: Event) {
+  if (isReadonly.value || child.isReadonly) {
+    return;
+  }
+  const checked = (event.target as HTMLInputElement).checked;
+  const nextVal = checked ? 'm' : 'n';
+  store.setMenuValueById(child.id, nextVal);
+  store.sendNewValue({
+    ...child,
+    value: nextVal,
+    lastModified: Date.now(),
+  });
+}
 
 const selectRef = ref<HTMLSelectElement | null>(null);
 const selectWidth = ref('140px');
@@ -91,25 +141,24 @@ const updateSelectWidth = () => {
     borderRight = parseFloat(style.borderRightWidth) || borderRight;
   }
 
-  const maxLabelWidth = labels.reduce((max: number, text: string) => {
-    return Math.max(max, measureTextWidth(text, font));
-  }, 0);
-
   const arrowSize = 16;
   const arrowGap = 8;
   const arrowExtra = Math.max(0, arrowSize + arrowGap - paddingRight);
-  const totalWidth = Math.ceil(
-    maxLabelWidth + paddingLeft + paddingRight + borderLeft + borderRight + arrowExtra
+  const width = computeSelectWidth(
+    labels,
+    { paddingLeft, paddingRight, borderLeft, borderRight, arrowExtra },
+    (text: string) => measureTextWidth(text, font),
+    minWidth
   );
-  selectWidth.value = `${Math.max(minWidth, totalWidth)}px`;
+  selectWidth.value = `${width}px`;
 };
 
 function handleChange() {
-  // 如果是只读状态，不处理变更
+
   if (isReadonly.value) {
     return;
   }
-  emit('change', localValue.value);
+  emit('change', localValue.value === '' ? null : localValue.value);
 }
 
 function toggleHelp() {
@@ -119,19 +168,18 @@ function toggleHelp() {
   }
 }
 
-watch(() => props.config.value, (newValue) => {
-  localValue.value = newValue || '';
+watch(() => [props.config.value, isMMode.value], () => {
+  localValue.value = resolveLocalValue();
 });
 
 watch(optionLabels, () => {
-  nextTick(updateSelectWidth);
+  void nextTick(updateSelectWidth);
 }, { immediate: true });
 
 onMounted(() => {
-  nextTick(updateSelectWidth);
+  void nextTick(updateSelectWidth);
 });
 
-// 监听全局关闭所有帮助信息
 watch(closeAllHelpTimestamp, () => {
   if (isHelpVisible.value) {
     isHelpVisible.value = false;
@@ -143,7 +191,7 @@ watch(closeAllHelpTimestamp, () => {
   <div class="select-dropdown-container" :class="{ readonly: isReadonly }">
     <div class="input-group">
       <div class="label-row">
-        <!-- 占位符，确保与 checkbox 宽度对齐 -->
+
         <div class="icon-placeholder"></div>
         <label :for="props.config.id" class="input-label">
           {{ props.config.title }}
@@ -167,73 +215,42 @@ watch(closeAllHelpTimestamp, () => {
           :title="isReadonly ? readonlyReason : undefined"
           :style="{ width: selectWidth, maxWidth: '100%' }"
         >
+          <option v-if="isOptional" value="">(None / n)</option>
+          <option v-if="canBeMMode" value="__MODE_M__">Module (m)</option>
           <option v-for="option in options" :key="option.id" :value="option.name">
             {{ option.title }}
           </option>
         </select>
       </div>
+      <div v-if="isMMode && tristateMembers.length > 0" class="tristate-choice-members">
+        <label
+          v-for="member in tristateMembers"
+          :key="member.id"
+          class="tristate-member-item"
+        >
+          <input
+            type="checkbox"
+            :checked="member.value === 'm'"
+            :disabled="isReadonly || member.isReadonly"
+            @change="toggleTristateMemberM(member, $event)"
+          />
+          <span>&lt;M&gt; {{ member.title || member.name }}</span>
+        </label>
+      </div>
     </div>
-    
-    <!-- 只读状态提示 -->
+
     <div v-if="isReadonly && readonlyReason" class="readonly-notice">
       <IconLock class="readonly-notice-icon" />
       <span>{{ readonlyReason }}</span>
     </div>
-    
-    <!-- Enhanced help information matching Kconfiglib format -->
-    <div v-show="isHelpVisible" class="help-section">
-      <p class="help-kconfig-title">
-        <strong>Name:</strong> {{ props.config.name }}
-      </p>
 
-      <p v-if="props.config.prompt" class="help-kconfig-title">
-        <strong>Prompt:</strong> {{ props.config.prompt }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Type:</strong> {{ props.config.type }}
-      </p>
-
-      <p class="help-kconfig-title">
-        <strong>Value:</strong> {{ props.config.value ?? 'n' }}
-      </p>
-
-      <div v-if="props.config.help" class="help-kconfig-title">
-        <strong>Help:</strong>
-        <div class="content help-content" v-html="props.config.help" />
-      </div>
-
-      <p v-if="props.config.directDepExpr" class="help-kconfig-title">
-        <strong>Direct dependencies:</strong><br>
-        {{ props.config.directDepExpr }}
-      </p>
-
-      <div class="help-kconfig-title">
-        <p v-if="props.config.sourceFile && props.config.linenr">
-          <strong>At:</strong> {{ props.config.sourceFile }}:{{ props.config.linenr }}
-        </p>
-        <p v-else-if="props.config.sourceFile">
-          <strong>Source:</strong> {{ props.config.sourceFile }}
-        </p>
-
-        <p v-if="props.config.menuPath">
-          <strong>Menu path:</strong> {{ props.config.menuPath }}
-        </p>
-
-        <div v-if="props.config.sourceFiles && props.config.sourceFiles.length > 0">
-          <strong>Includes:</strong>
-          <ul style="margin: 5px 0; padding-left: 20px;">
-            <li v-for="(file, index) in props.config.sourceFiles" :key="index">{{ file }}</li>
-          </ul>
-        </div>
-      </div>
-    </div>
+    <ConfigHelpSection v-show="isHelpVisible" :config="props.config" />
   </div>
 </template>
 
 <style scoped>
 .select-dropdown-container {
-  /* Use form-group spacing from reference project - 缩进由父组件configElement控制 */
+
   padding-left: 0px;
   margin-top: 9px;
   margin-bottom: 9px;
@@ -254,7 +271,6 @@ watch(closeAllHelpTimestamp, () => {
   width: 100%;
 }
 
-/* 占位符，用于与复选框对齐 */
 .icon-placeholder {
   width: 27px;
   flex-shrink: 0;
@@ -271,7 +287,7 @@ watch(closeAllHelpTimestamp, () => {
 
 .field-row {
   width: 100%;
-  padding-left: 80px; /* icon placeholder (27px) + 间距 12px，确保下拉框相对标题有清晰缩进 */
+  padding-left: 80px;
 }
 
 .select-dropdown {
@@ -281,7 +297,7 @@ watch(closeAllHelpTimestamp, () => {
   --kconfig-select-foreground: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
   --kconfig-select-shadow: none;
 
-  width: auto; /* 宽度由内联 style 动态控制 */
+  width: auto;
   max-width: 100%;
   display: inline-block;
   align-self: flex-start;
@@ -314,7 +330,6 @@ watch(closeAllHelpTimestamp, () => {
   box-shadow: 0 0 0 1px var(--vscode-focusBorder, var(--kconfig-select-border));
 }
 
-/* 浅色主题优化 */
 :global(.vscode-light) .select-dropdown {
   border-color: rgba(0, 0, 0, 0.25);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -330,7 +345,6 @@ watch(closeAllHelpTimestamp, () => {
   box-shadow: 0 0 0 1px var(--vscode-focusBorder, #007acc), 0 1px 3px rgba(0, 0, 0, 0.1);
 }
 
-/* 深色主题优化 */
 :global(.vscode-dark) .select-dropdown {
   border-color: rgba(255, 255, 255, 0.18);
 }
@@ -384,14 +398,12 @@ watch(closeAllHelpTimestamp, () => {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 
-/* 浅色主题的帮助信息背景 */
 :global(.vscode-light) .help-section {
   background-color: rgba(245, 245, 245, 0.8);
   border-left-color: var(--vscode-textLink-foreground, #0066b8);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
-/* 深色主题的帮助信息背景 */
 :global(.vscode-dark) .help-section {
   background-color: rgba(45, 45, 48, 0.6);
   border-left-color: var(--vscode-textLink-foreground, #4db6ac);
@@ -403,7 +415,6 @@ watch(closeAllHelpTimestamp, () => {
   margin-top: 4px;
 }
 
-/* 只读状态样式 */
 .select-dropdown-container.readonly {
   opacity: 0.7;
 }
@@ -466,5 +477,21 @@ watch(closeAllHelpTimestamp, () => {
 :global(.vscode-dark) .select-dropdown {
   --kconfig-select-border: var(--vscode-dropdown-border, rgba(255, 255, 255, 0.18));
   --kconfig-select-shadow: none;
+}
+
+.tristate-choice-members {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding-left: 4px;
+}
+
+.tristate-member-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
 }
 </style>
