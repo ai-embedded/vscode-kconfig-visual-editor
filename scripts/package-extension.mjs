@@ -85,7 +85,7 @@ export function computeOutputPath(manifest) {
 function defaultRunner(vsceBin, outPath) {
     return spawnSync(
         process.execPath,
-        [vsceBin, "package", "--no-rewrite-relative-links", "-o", outPath],
+        [vsceBin, "package", "-o", outPath],
         { cwd: ROOT, stdio: "inherit" }
     );
 }

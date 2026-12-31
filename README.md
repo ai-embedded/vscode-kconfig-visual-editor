@@ -199,6 +199,11 @@ This extension contributes the following settings:
 
 ## Release Notes
 
+- 1.0.1:
+   - **Zephyr `prj.conf` / `sysbuild.conf` minimal delta sync on save**: Added `kconfig.zephyr.syncPrjConf` (enabled by default). When saving in Zephyr mode, changed `CONFIG_*` entries are incrementally merged back into `prj.conf` (or `sysbuild.conf` / `sysbuild/<domain>.conf`) so changes survive `west build -t pristine`.
+   - **Marketplace metadata & search keyword optimization**: Updated localized `displayName` to `Kconfig Visual Editor (ESP-IDF, Zephyr, RT-Thread)`, synced the Traditional Chinese `description`, prioritized core SDK keywords, added `west` and `autoconf`, and trimmed overly generic keywords.
+   - **Packaging fix**: Removed `--no-rewrite-relative-links` from `vsce package` so relative links and images resolve properly on the Marketplace page.
+
 - 1.0.0:
    - **Performance refactor — opens much faster**: Reworked parsing, caching, initial transfer and rendering. On a large Zephyr project (31,632 nodes), cold backend initialization drops from ~4.2 s to ~1.45 s; with the optional `kconfig.prewarm.enabled` background prewarm, opening to full readiness in real VS Code takes ~0.8 s. Parsing 20,000 symbols / 1,001 cascaded `source` files drops from 7.7 s to 0.77 s. Initial menu transfer is gzip-compressed from 11.23 MB to 0.95 MB (SSH Remote first-screen tail 6.7 s → 0.6 s), and Webview first-screen rendering drops from 2.3 s to 0.5 s.
    - **New Zephyr project support**: Auto-detects Zephyr workspaces, reads ~100 Kconfig environment variables from `build/build.ninja` (falling back to `CMakeCache.txt`), locates `<app>/Kconfig` or `$ZEPHYR_BASE/Kconfig`, reads/writes `<build>/zephyr/.config`, and generates `include/generated/zephyr/autoconf.h`. Supports `kconfig.zephyr.zephyrBase`, `.west` workspace discovery, and a static preview fallback without build artifacts.

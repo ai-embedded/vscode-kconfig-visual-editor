@@ -195,6 +195,11 @@ VSCode Kconfig / menuconfig 可视化编辑器，支持 **ESP-IDF**、**Zephyr**
 
 ## 版本更新记录
 
+- 1.0.1:
+   - **Zephyr 保存时同步最小增量至 `prj.conf` / `sysbuild.conf`**：新增配置项 `kconfig.zephyr.syncPrjConf`（默认开启）。在 Zephyr 模式下保存时，将本次修改的 `CONFIG_*` 项按最小 diff 增量合并写回 `prj.conf`（或 `sysbuild.conf` / `sysbuild/<domain>.conf`），避免 `west build -t pristine` 或清理 `build/` 后丢失配置。
+   - **优化插件市场展示名称与搜索关键词**：三语 `displayName` 统一更新为 `Kconfig Visual Editor (ESP-IDF, Zephyr, RT-Thread)`，补齐繁中 `description` 说明，前置核心 SDK 关键词，新增 `west`、`autoconf` 并精简泛词。
+   - **修复打包相对链接问题**：移除 `vsce package` 的 `--no-rewrite-relative-links` 参数，使市场页面中的相对链接与图片路径正常解析。
+
 - 1.0.0:
    - **性能重构，打开更快**：重写解析、缓存、首屏传输与渲染链路。大型 Zephyr 工程（31,632 个节点）冷启动后端初始化由约 4.2 秒降至约 1.45 秒；开启可选的 `kconfig.prewarm.enabled` 后台预热后，真实 VS Code 中打开到全量就绪约 0.8 秒。20,000 符号 / 1,001 个级联 `source` 的解析由 7.7 秒降至 0.77 秒；初始菜单传输经 gzip 压缩由 11.23 MB 降至 0.95 MB，SSH 远程首屏尾部由 6.7 秒降至 0.6 秒；Webview 首屏渲染由 2.3 秒降至 0.5 秒。
    - **新增 Zephyr 工程支持**：自动识别 Zephyr 工作区，从 `build/build.ninja`（回退 `CMakeCache.txt`）读取约 100 个 Kconfig 环境变量，定位 `<app>/Kconfig` 或 `$ZEPHYR_BASE/Kconfig`，读写 `<build>/zephyr/.config`，并生成 `include/generated/zephyr/autoconf.h`；支持 `kconfig.zephyr.zephyrBase`、`.west` 工作区发现及无构建产物时的静态预览兜底。

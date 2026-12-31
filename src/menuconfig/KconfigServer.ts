@@ -31,7 +31,141 @@ import { unescapeKconfigString } from "./KconfigParser";
 import { collectUnknownBlocks, UnknownBlock } from "./configLineMerge";
 import type { SdkEnvironment } from "../sdk/types";
 import { resolveBuildDir } from "../sdk/fsProbe";
+import { isZephyrStaticFallback, readSysbuildDefaultDomain } from "../sdk/zephyr";
 import { hasRtThreadProjectMarkers } from "../rtthread/pkgsDirResolver";
+
+const PRJ_CONF_ASSIGN_RE = /^CONFIG_([^=\s]+)=(.*)$/;
+const PRJ_CONF_NOT_SET_RE = /^#\s*CONFIG_([^\s]+)\s+is\s+not\s+set\s*$/;
+
+function splitConfigValueAndComment(rawValue: string): { value: string; trailingComment: string } {
+    let inQuotes = false;
+    for (let i = 0; i < rawValue.length; i += 1) {
+        const ch = rawValue[i];
+        if (ch === "\\" && inQuotes) {
+            i += 1;
+            continue;
+        }
+        if (ch === '"') {
+            inQuotes = !inQuotes;
+            continue;
+        }
+        if (ch === "#" && !inQuotes) {
+            const valuePart = rawValue.slice(0, i);
+            const trimmedValue = valuePart.trimEnd();
+            const trailingComment = rawValue.slice(trimmedValue.length);
+            return { value: trimmedValue, trailingComment };
+        }
+    }
+    return { value: rawValue.trimEnd(), trailingComment: "" };
+}
+
+export function extractConfigAssignments(content: string): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) {
+            continue;
+        }
+        const assignMatch = PRJ_CONF_ASSIGN_RE.exec(line);
+        if (assignMatch) {
+            const { value } = splitConfigValueAndComment(assignMatch[2]);
+            map.set(assignMatch[1], `CONFIG_${assignMatch[1]}=${value}`);
+            continue;
+        }
+        const notSetMatch = PRJ_CONF_NOT_SET_RE.exec(line);
+        if (notSetMatch) {
+            map.set(notSetMatch[1], `# CONFIG_${notSetMatch[1]} is not set`);
+        }
+    }
+    return map;
+}
+
+export function mergePrjConfDelta(
+    existingPrjConf: string,
+    previousConfigContent: string,
+    nextConfigContent: string
+): string {
+    const prevMap = extractConfigAssignments(previousConfigContent);
+    const nextMap = extractConfigAssignments(nextConfigContent);
+
+    const changed = new Map<string, string>();
+    for (const [symbol, nextLine] of nextMap.entries()) {
+        if (prevMap.get(symbol) !== nextLine) {
+            changed.set(symbol, nextLine);
+        }
+    }
+    for (const symbol of prevMap.keys()) {
+        if (!nextMap.has(symbol)) {
+            changed.set(symbol, `# CONFIG_${symbol} is not set`);
+        }
+    }
+
+    if (changed.size === 0) {
+        return existingPrjConf;
+    }
+
+    const eol = existingPrjConf.includes("\r\n") ? "\r\n" : "\n";
+    const hasTrailingNewline = existingPrjConf.endsWith("\n");
+    const lines = existingPrjConf.split(/\r?\n/);
+    if (hasTrailingNewline && lines.length > 0 && lines[lines.length - 1] === "") {
+        lines.pop();
+    }
+
+    const applied = new Set<string>();
+    const outLines: string[] = [];
+
+    for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        let symbol: string | undefined;
+        const assignMatch = PRJ_CONF_ASSIGN_RE.exec(trimmed);
+        if (assignMatch) {
+            symbol = assignMatch[1];
+        } else {
+            const notSetMatch = PRJ_CONF_NOT_SET_RE.exec(trimmed);
+            if (notSetMatch) {
+                symbol = notSetMatch[1];
+            }
+        }
+
+        if (symbol !== undefined && changed.has(symbol)) {
+            const replacement = changed.get(symbol)!;
+            const parsedAssign = assignMatch ? splitConfigValueAndComment(assignMatch[2]) : undefined;
+            const trailingComment = parsedAssign?.trailingComment ?? "";
+            if (
+                assignMatch &&
+                parsedAssign?.value === "n" &&
+                replacement === `# CONFIG_${symbol} is not set`
+            ) {
+                outLines.push(`CONFIG_${symbol}=n${trailingComment}`);
+            } else if (
+                replacement === `# CONFIG_${symbol} is not set` &&
+                trimmed.startsWith(`CONFIG_${symbol}=`) &&
+                !prevMap.has(symbol)
+            ) {
+                outLines.push(rawLine);
+            } else {
+                const nextLine = replacement === `# CONFIG_${symbol} is not set` && assignMatch
+                    ? `CONFIG_${symbol}=n`
+                    : replacement;
+                outLines.push(`${nextLine}${trailingComment}`);
+            }
+            applied.add(symbol);
+        } else {
+            outLines.push(rawLine);
+        }
+    }
+
+    for (const [symbol, nextLine] of changed.entries()) {
+        if (applied.has(symbol) || !nextMap.has(symbol)) {
+            continue;
+        }
+        const notSetMatch = PRJ_CONF_NOT_SET_RE.exec(nextLine);
+        outLines.push(notSetMatch ? `CONFIG_${notSetMatch[1]}=n` : nextLine);
+    }
+
+    const joined = outLines.join(eol);
+    return hasTrailingNewline || existingPrjConf.length > 0 ? joined + eol : joined;
+}
 
 interface KconfigServerOptions {
     workspaceFolder: vscode.Uri;
@@ -149,6 +283,7 @@ export class KconfigServer extends EventEmitter {
     private disposed = false;
     private reinitTail: Promise<void> = Promise.resolve();
     private activeReinitCount = 0;
+    private lastSaveResult: { savedPrjConfPath: string | null; buildConfigOnlyWarning?: string } | null = null;
     private deferredUpdates: Menu[] = [];
 
     constructor(options: KconfigServerOptions) {
@@ -650,7 +785,32 @@ export class KconfigServer extends EventEmitter {
                 unknownLines: this.unknownConfigBlocks,
             });
 
-            this.loadedConfigBaseline = await this.readConfigBaselineAfterSave();
+            const previousConfigBaseline = this.loadedConfigBaseline;
+
+            const nextConfigBaseline = await this.readConfigBaselineAfterSave();
+            this.loadedConfigBaseline = nextConfigBaseline;
+
+            const target = this.resolveZephyrPrjConfTarget();
+            let savedPrjConfPath: string | null = null;
+            if (target.path && previousConfigBaseline !== null && nextConfigBaseline !== null) {
+                const existingPrjConf = await fs.promises.readFile(target.path, "utf8");
+                const mergedPrjConf = mergePrjConfDelta(
+                    existingPrjConf,
+                    previousConfigBaseline,
+                    nextConfigBaseline
+                );
+                if (mergedPrjConf !== existingPrjConf) {
+                    await fs.promises.writeFile(target.path, mergedPrjConf, "utf8");
+                    savedPrjConfPath = target.path;
+                    Logger.info(() => `[SAVE] Merged minimal Kconfig delta into ${target.path}`);
+                }
+            } else if (target.isBuildConfigOnly && target.reason) {
+                Logger.warn(`[SAVE] ${target.reason}`);
+            }
+            this.lastSaveResult = {
+                savedPrjConfPath,
+                ...(target.isBuildConfigOnly && target.reason ? { buildConfigOnlyWarning: target.reason } : {}),
+            };
 
             this.unsavedChanges = false;
             this.emit("configSaved");
@@ -659,6 +819,64 @@ export class KconfigServer extends EventEmitter {
 
             throw error;
         }
+    }
+
+    public getLastSaveResult(): { savedPrjConfPath: string | null; buildConfigOnlyWarning?: string } | null {
+        return this.lastSaveResult;
+    }
+
+    private resolveZephyrPrjConfTarget(): { path: string | null; isBuildConfigOnly: boolean; reason?: string } {
+        if (this.sdkEnv?.kind !== "zephyr" || isZephyrStaticFallback(this.sdkEnv)) {
+            return { path: null, isBuildConfigOnly: false };
+        }
+        const syncEnabled = vscode.workspace
+            .getConfiguration("kconfig", this.workspaceFolder)
+            .get<boolean>("zephyr.syncPrjConf", true);
+        if (!syncEnabled) {
+            return { path: null, isBuildConfigOnly: false };
+        }
+        const root = this.sdkEnv.projectRoot ?? this.workspaceFolder.fsPath;
+        const configDir = path.dirname(this.configFile);
+        if (path.basename(configDir) !== "zephyr" && fs.existsSync(path.join(configDir, "domains.yaml"))) {
+            const topSysbuildConf = path.join(root, "sysbuild.conf");
+            if (fs.existsSync(topSysbuildConf)) {
+                return { path: topSysbuildConf, isBuildConfigOnly: false };
+            }
+            return {
+                path: null,
+                isBuildConfigOnly: true,
+                reason: `Sysbuild 顶层配置未找到 ${topSysbuildConf}，改动仅写入 ${this.configFile}（不会污染主工程 prj.conf，pristine 重建可能覆盖）`,
+            };
+        }
+        if (path.basename(configDir) === "zephyr") {
+            const domainBuildDir = path.dirname(configDir);
+            const buildRoot = path.dirname(domainBuildDir);
+            const domainsYaml = path.join(buildRoot, "domains.yaml");
+            if (fs.existsSync(domainsYaml)) {
+                const domainName = path.basename(domainBuildDir);
+                const defaultDomain = readSysbuildDefaultDomain(buildRoot);
+                if (defaultDomain && domainName !== defaultDomain) {
+                    const sysbuildConf = path.join(root, "sysbuild", `${domainName}.conf`);
+                    if (fs.existsSync(sysbuildConf)) {
+                        return { path: sysbuildConf, isBuildConfigOnly: false };
+                    }
+                    return {
+                        path: null,
+                        isBuildConfigOnly: true,
+                        reason: `Sysbuild 非主域 "${domainName}" 未找到 ${sysbuildConf}，改动仅写入 ${this.configFile}（不会污染主工程 prj.conf，pristine 重建可能覆盖）`,
+                    };
+                }
+            }
+        }
+        const candidate = path.join(root, "prj.conf");
+        if (fs.existsSync(candidate)) {
+            return { path: candidate, isBuildConfigOnly: false };
+        }
+        return {
+            path: null,
+            isBuildConfigOnly: true,
+            reason: `未找到 ${candidate}，改动仅写入 ${this.configFile}（pristine 重建可能覆盖）`,
+        };
     }
 
     public async saveDefconfig(filepath?: string): Promise<void> {

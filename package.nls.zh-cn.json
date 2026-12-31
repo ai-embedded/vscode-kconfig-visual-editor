@@ -1,5 +1,5 @@
 {
-  "displayName": "Kconfig Visual Editor",
+  "displayName": "Kconfig Visual Editor (ESP-IDF, Zephyr, RT-Thread)",
   "description": "Kconfig / menuconfig 可视化编辑器，支持 ESP-IDF、Zephyr、RT-Thread，提供语法高亮与代码片段",
   "command.menuconfig.start": "打开 Kconfig 可视化编辑器",
   "command.menuconfig.reload": "从磁盘重新加载",
@@ -18,5 +18,6 @@
   "config.autoOpen.enabled": "切换到工程根 Kconfig 文件时自动打开可视化编辑器（组件 Kconfig 不会自动打开）。",
   "config.espIdf.idfPath": "### ESP-IDF\n配置在没有 `build/config.env` 的独立 ESP-IDF 工程中使用的 `IDF_PATH` 根目录路径。",
   "config.prewarm.enabled": "在已信任且存在配置或构建产物的单根 Zephyr、ESP-IDF 或 RT-Thread 工作区中，激活后在后台预热 Kconfig（默认关闭；非这三类工程即使开启也不会预热）。会消耗额外的 CPU 和内存以缩短打开时间。",
-  "config.zephyr.zephyrBase": "### Zephyr\n配置在没有 `build/` 构建产物的 Zephyr 工程中用于静态预览 Kconfig 的 `ZEPHYR_BASE` 根目录路径。"
+  "config.zephyr.zephyrBase": "### Zephyr\n配置在没有 `build/` 构建产物的 Zephyr 工程中用于静态预览 Kconfig 的 `ZEPHYR_BASE` 根目录路径。",
+  "config.zephyr.syncPrjConf": "### Zephyr\n在 Zephyr 模式下保存时，将本次修改的 `CONFIG_*` 项按最小 diff 增量合并写回 `prj.conf`（或 `sysbuild.conf` / `sysbuild/<domain>.conf`），避免 `west build -t pristine` 或清理 `build/` 后丢失配置。"
 }

@@ -2,7 +2,7 @@
   "name": "kconfig-visual-editor",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "Apache-2.0",
   "publisher": "flyingcys",
   "icon": "resources/icons/install-complete.png",
@@ -31,23 +31,22 @@
   "keywords": [
     "kconfig",
     "menuconfig",
-    "esp-idf",
-    "espidf",
-    "esp32",
     "zephyr",
+    "esp-idf",
     "rt-thread",
+    "espidf",
     "rtthread",
+    "esp32",
     "rtos",
     "sdkconfig",
     "rtconfig",
     "defconfig",
     "prj.conf",
+    "west",
+    "autoconf",
     "linux",
     "kernel",
-    "embedded",
-    "iot",
-    "configuration",
-    "build system"
+    "embedded"
   ],
   "activationEvents": [
     "onLanguage:kconfig",
@@ -202,6 +201,13 @@
           "default": "",
           "order": 52,
           "markdownDescription": "%config.zephyr.zephyrBase%"
+        },
+        "kconfig.zephyr.syncPrjConf": {
+          "scope": "resource",
+          "type": "boolean",
+          "default": true,
+          "order": 54,
+          "markdownDescription": "%config.zephyr.syncPrjConf%"
         },
         "kconfig.prewarm.enabled": {
           "scope": "application",

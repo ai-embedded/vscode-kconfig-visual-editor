@@ -1,5 +1,5 @@
 {
-  "displayName": "Kconfig Visual Editor",
+  "displayName": "Kconfig Visual Editor (ESP-IDF, Zephyr, RT-Thread)",
   "description": "Visual Kconfig & menuconfig editor for ESP-IDF, Zephyr, and RT-Thread with syntax highlighting and snippets",
   "command.menuconfig.start": "Open Kconfig Visual Editor",
   "command.menuconfig.reload": "Reload from Disk",
@@ -18,5 +18,6 @@
   "config.autoOpen.enabled": "Automatically open the visual editor when switching to the project root Kconfig file (component Kconfig files are not auto-opened).",
   "config.espIdf.idfPath": "### ESP-IDF\nConfigure the `IDF_PATH` root directory used when opening standalone ESP-IDF projects without `build/config.env`.",
   "config.prewarm.enabled": "Prewarm Kconfig in memory after activation for trusted single-folder Zephyr, ESP-IDF, or RT-Thread workspaces with an existing configuration/build (disabled by default; non-SDK projects are never prewarmed). Uses extra CPU and memory to reduce opening time.",
-  "config.zephyr.zephyrBase": "### Zephyr\nConfigure the `ZEPHYR_BASE` root directory used for static Kconfig preview when opening Zephyr projects without `build/` artifacts."
+  "config.zephyr.zephyrBase": "### Zephyr\nConfigure the `ZEPHYR_BASE` root directory used for static Kconfig preview when opening Zephyr projects without `build/` artifacts.",
+  "config.zephyr.syncPrjConf": "### Zephyr\nWhen saving in Zephyr mode, merge the minimal diff of changed `CONFIG_*` entries back into `prj.conf` (or `sysbuild.conf` / `sysbuild/<domain>.conf`) so changes survive `west build -t pristine`."
 }

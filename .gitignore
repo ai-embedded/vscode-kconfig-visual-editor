@@ -1,22 +1,14 @@
-# Dependency directories
+# Dependencies
 node_modules/
-# B1-03：带尾斜杠只匹配**目录**；worktree/沙箱里软链过来的 node_modules 是符号
-# 链接，需要无尾斜杠的形式才被忽略，否则 git status 里出现 ?? node_modules，
-# 合并 worktree 时 `git add -A` 会把链接本身提交进去。
+# Without trailing slash to also match symlinked node_modules in worktrees/sandboxes
 node_modules
 jspm_packages/
 
-# Distribution directory
+# Build & test outputs
 dist/
 out/
-
-# e2e 真机 harness 的产物（artifacts/kconfig-e2e/<runId>/）与 VSCode 测试宿主
-# 下载的二进制 + 隔离 profile。两者都是可重新生成的大块头，且 profile 属
-# 会话状态——提交它会让下一次 run 读到上一次的状态。
 artifacts/
 .vscode-test/
-
-# VSCode extension packaged files
 *.vsix
 
 # Logs
@@ -32,49 +24,37 @@ pids
 *.seed
 *.pid.lock
 
-# Coverage directory used by tools like istanbul
+# Coverage
 coverage/
 coverage-vitest/
-
-# nyc test coverage
 .nyc_output
 
-# Optional npm cache directory
+# Misc caches & artifacts
 .npm
-
-# Optional eslint cache
 .eslintcache
-
-# Optional REPL history
 .node_repl_history
-
-# Output of 'npm pack'
 *.tgz
-
-# Yarn Integrity file
 .yarn-integrity
 
-# dotenv environment variable files
+# Environment files
 .env
 .env.test
 
-# OS specific files
+# OS files
 .DS_Store
 Thumbs.db
 
-# Kconfig cache
+# Local caches & reference repos
 .kconfig-cache
-
-# Kconfiglib 上游参考实现（本地检出，不纳入版本控制）
 Kconfiglib/
-# out/ 的构建中间态与开发期 watch 产物（out-swap.mjs 的 stage 用唯一后缀）
+
+# Atomic build staging directories
 out.watch/
 out.new/
 out.new-*/
 out.old/
-# dist/ 若将来启用 swap，同样需要中间态（本轮只加锁不 swap，先备着）
 dist.new/
 dist.new-*/
-# 构建元数据（构建输入指纹，2026-11-17）
-# 只锚定仓库根的 build/；test-kconfig 下 SDK 夹具的 build/ 是 e2e 必需输入，已入库。
+
+# Root build metadata only (keep build/ inside test-kconfig/ SDK fixtures)
 /build/

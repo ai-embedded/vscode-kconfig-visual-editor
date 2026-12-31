@@ -453,3 +453,29 @@ export function resolveZephyrStaticEnvironment(options: {
         },
     };
 }
+
+export function isZephyrStaticFallback(env: SdkEnvironment | undefined): boolean {
+    if (!env || env.kind !== "zephyr") {
+        return false;
+    }
+    return !env.trackedFiles.some((file) => /[\\/](build\.ninja|CMakeCache\.txt)$/.test(file));
+}
+
+export function readSysbuildDefaultDomain(buildDir: string): string | undefined {
+    const domainsPath = path.join(buildDir, "domains.yaml");
+    const text = readTextFile(domainsPath);
+    if (!text) {
+        return undefined;
+    }
+    for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) {
+            continue;
+        }
+        const match = /^default(?:_domain)?\s*:\s*['"]?([A-Za-z0-9_.-]+)['"]?\s*(?:#.*)?$/.exec(line);
+        if (match && match[1]) {
+            return match[1];
+        }
+    }
+    return undefined;
+}
